@@ -9,6 +9,7 @@
 #include <spawn.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,7 +24,8 @@
 #define ASU_LDID ROOT_PATH("/usr/bin/asu_ldid")
 #define ASU_APP_ROOT "/private/var/containers/Bundle/Application"
 #define ASU_MARKER ".asu-signed"
-#define ASU_LOG ROOT_PATH("/var/tmp/asu_signd.log")
+// Plain /var/tmp: ROOT_PATH() would point this at the (nonexistent) /var/jb/var/tmp.
+#define ASU_LOG "/var/tmp/asu_signd.log"
 
 // launchd gives this job a small per-process memory budget (it was jetsam-killed
 // with JETSAM_REASON_MEMORY_PERPROCESSLIMIT when it read whole images and
@@ -240,15 +242,58 @@ static bool ComputeCdhash(const char *path, uint8_t cdhash[20]) {
 	return haveCd;
 }
 
+static bool CopyFile(const char *from, const char *to) {
+	FILE *in = fopen(from, "rb");
+	if (in == NULL) {
+		return false;
+	}
+	FILE *out = fopen(to, "wb");
+	if (out == NULL) {
+		fclose(in);
+		return false;
+	}
+
+	char buffer[16384];
+	size_t got = 0;
+	bool ok = true;
+	while ((got = fread(buffer, 1, sizeof(buffer), in)) > 0) {
+		if (fwrite(buffer, 1, got, out) != got) {
+			ok = false;
+			break;
+		}
+	}
+	if (ferror(in)) {
+		ok = false;
+	}
+
+	fclose(out);
+	fclose(in);
+	return ok;
+}
 static bool RunLdid(const char *entitlementsPath, const char *binaryPath) {
 	char signFlag[PATH_MAX];
 	snprintf(signFlag, sizeof(signFlag), "-S%s", entitlementsPath);
 
 	pid_t child = 0;
-	const char *arguments[] = { ASU_LDID, signFlag, binaryPath, NULL };
-	int status = posix_spawn(&child, ASU_LDID, NULL, NULL, (char * const *) arguments, environ);
+	const char *lsc = ASU_LDID;
+	const char *arguments[] = { lsc, signFlag, binaryPath, NULL };
+
+	// Give the child our log as stdout/stderr so ldid's own complaint is kept.
+	posix_spawn_file_actions_t actions;
+	posix_spawn_file_actions_init(&actions);
+	int logFd = open(ASU_LOG, O_WRONLY | O_CREAT | O_APPEND, 0644);
+	if (logFd >= 0) {
+		posix_spawn_file_actions_adddup2(&actions, logFd, STDOUT_FILENO);
+		posix_spawn_file_actions_adddup2(&actions, logFd, STDERR_FILENO);
+	}
+
+	int status = posix_spawn(&child, lsc, &actions, NULL, (char * const *) arguments, environ);
+	posix_spawn_file_actions_destroy(&actions);
+	if (logFd >= 0) {
+		close(logFd);
+	}
 	if (status != 0) {
-		Log("  posix_spawn(%s) failed: %d", ASU_LDID, status);
+		Log("  posix_spawn(%s) failed: %d", lsc, status);
 		return false;
 	}
 	int waitStatus = 0;
@@ -396,8 +441,25 @@ static void SignTree(const char *entitlementsPath, const char *root, size_t *sig
 			continue; // already signed by its publisher
 		}
 
-		if (!RunLdid(entitlementsPath, path)) {
-			Log("  ldid failed: %s", path);
+		// ldid creates its temporary file next to the target, which a launchd
+		// daemon cannot do inside the app container. Sign a copy in /var/tmp and
+		// move the signed bytes back instead.
+		char scratch[PATH_MAX];
+		snprintf(scratch, sizeof(scratch), "/var/tmp/asu_sign_%d.bin", getpid());
+		bool signedOk = false;
+		if (!CopyFile(path, scratch)) {
+			Log("  copy-out failed (errno=%d): %s", errno, path);
+		} else {
+			if (!RunLdid(entitlementsPath, scratch)) {
+				Log("  ldid failed on the scratch copy: %s", path);
+			} else if (!CopyFile(scratch, path)) {
+				Log("  copy-back failed (errno=%d): %s", errno, path);
+			} else {
+				signedOk = true;
+			}
+			unlink(scratch);
+		}
+		if (!signedOk) {
 			continue;
 		}
 		chmod(path, 0755);
@@ -507,6 +569,15 @@ int main(int argc, char **argv) {
 	(void) argv;
 
 	chmod(ASU_LDID, 0755);
+	// Whether this job may write into app containers decides if signing can
+	// work at all; log it once at startup so the answer is in the log file.
+	{
+		int probe = open("/private/var/containers/Bundle/Application", O_RDONLY);
+		Log("container root readable: %d (errno=%d)", probe, probe == -1 ? errno : 0);
+		if (probe != -1) {
+			close(probe);
+		}
+	}
 	Log("=== asu_signd started (ldid=%s, jbctl=%s) ===", ASU_LDID, ROOT_PATH("/usr/bin/jbctl"));
 
 	if (getenv("ASU_SIGND_ONCE") != NULL) {

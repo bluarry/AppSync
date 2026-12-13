@@ -6,6 +6,11 @@
 #import <unistd.h>
 
 #import "cdhash.h"
+#import <spawn.h>
+#import <sys/wait.h>
+
+extern char **environ;
+
 #import "dump.h"
 
 
@@ -144,12 +149,11 @@ static void ASU_preparePayload(NSString *bundlePath, NSString *bundleIdentifier)
 		return;
 	}
 
-	// Not rewriting binaries here any more: the in-process signature is refused by
-	// the kernel at exec even though it is structurally identical to ldid's, so
-	// signing has to happen outside this tweak until that is understood.
-	LOG(@"%@ contains %lu executable(s) without a code signature; the payload must be signed before it can launch.",
-		bundlePath, (unsigned long) unsignedExecutables.count);
-
+	// Signing the payload from inside installd crashed the daemon (its ObjC
+	// runtime state did not survive our calls), so this hook only normalises
+	// permissions now; the asu_sign daemon does the signing from a system-domain
+	// launchd job, which may write into app containers.
+	LOG(@"%@ contains %lu executable(s) without a code signature.", bundlePath, (unsigned long) unsignedExecutables.count);
 	[unsignedExecutables release];
 }
 

@@ -161,12 +161,18 @@ int main(int argc, const char **argv) {
 		#endif
 
 		#ifdef POSTINST
-			// Payload signing daemon: install it, then (re)load it.
+			// The payload-signing daemon is not loaded for now. A job started by
+			// dpkg's postinst always lands in the mobile user domain, and such a
+			// job may not write into app containers (copying a signed image back
+			// fails with EPERM); doing the signing inside installd instead crashed
+			// that daemon. The tooling ships, but stays out of launchd.
 			write_signd_plist();
 			printf("Unloading any previous asu_sign LaunchDaemon…\n");
 			run_launchctl(ASU_SIGND_PLIST, "unload", false);
-			printf("Loading the asu_sign LaunchDaemon…\n");
-			run_launchctl(ASU_SIGND_PLIST, "load", false);
+
+			char userDomain[64];
+			snprintf(userDomain, sizeof(userDomain), "user/%u/ai.akemi.asu_sign", (unsigned) getuid());
+			run_launchctl(userDomain, "bootout", false);
 		#else
 			printf("Unloading the asu_sign LaunchDaemon…\n");
 			run_launchctl(ASU_SIGND_PLIST, "unload", false);
