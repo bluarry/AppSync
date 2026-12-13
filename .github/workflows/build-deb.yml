@@ -88,6 +88,11 @@ jobs:
           SHORT_SHA=$(git rev-parse --short=7 "${GITHUB_SHA}")
           SUBJECT=$(git log -1 --format=%s "${GITHUB_SHA}")
 
+          # Only the two real packages are published. The nodelete-* transitional
+          # stubs (legacy package IDs, empty payloads) are still built and kept in
+          # the workflow artifacts, but they are not release assets.
+          RELEASE_GLOB="debs-out/ai.akemi.appsyncunified_*.deb"
+
           NOTES_FILE="${RUNNER_TEMP}/prerelease-notes.md"
           {
             printf '%s\n\n' "Pre-release .deb packages built from the latest [\`${GITHUB_REF_NAME}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commits/${GITHUB_REF_NAME}) commit. Each push replaces the packages on this release."
@@ -96,7 +101,7 @@ jobs:
             printf -- '- Message: %s\n' "${SUBJECT}"
             printf -- '- Workflow run: [%s](%s/%s/actions/runs/%s)\n' "${GITHUB_RUN_ID}" "${GITHUB_SERVER_URL}" "${GITHUB_REPOSITORY}" "${GITHUB_RUN_ID}"
             printf '\nPackages:\n\n'
-            for deb in debs-out/*.deb; do
+            for deb in ${RELEASE_GLOB}; do
               printf -- '- `%s`\n' "$(basename "${deb}")"
             done
           } > "${NOTES_FILE}"
@@ -122,7 +127,7 @@ jobs:
               --notes-file "${NOTES_FILE}"
           fi
 
-          for deb in debs-out/*.deb; do
+          for deb in ${RELEASE_GLOB}; do
             gh release upload "${RELEASE_TAG}" "${deb}" --clobber
           done
 
@@ -134,7 +139,7 @@ jobs:
               continue
             fi
             keep=0
-            for deb in debs-out/*.deb; do
+            for deb in ${RELEASE_GLOB}; do
               if [[ "${name}" == "$(basename "${deb}")" ]]; then
                 keep=1
                 break

@@ -85,6 +85,8 @@ jobs:
       - name: Upload .deb packages to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: debs-out/*.deb
+          # Only the two real packages go on the release. The nodelete-*
+          # transitional stubs stay in the workflow artifacts.
+          files: debs-out/ai.akemi.appsyncunified_*.deb
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
