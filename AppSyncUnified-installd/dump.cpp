@@ -479,6 +479,59 @@ cleanup:
 	return result;
 }
 
+int machoCodeSignatureState(const char *path) {
+	if (path == NULL) {
+		return kMachOStateNotMachO;
+	}
+
+	static union {
+		uint16_t word;
+		uint8_t byte[2];
+	} endian = {1};
+
+	little_ = endian.byte[0];
+
+	size_t size;
+	void *base(map(path, 0, _not(size_t), &size));
+	if (base == NULL) {
+		return kMachOStateNotMachO;
+	}
+
+	int state = kMachOStateNotMachO;
+	try {
+		FatHeader fat_header(base, size);
+		state = kMachOStateUnsigned;
+
+		_foreach (mach_header, fat_header.GetMachHeaders()) {
+			size_t sliceSize = mach_header.GetSize();
+
+			_foreach (load_command, mach_header.GetLoadCommands()) {
+				if (mach_header.Swap(load_command->cmd) != LC_CODE_SIGNATURE) {
+					continue;
+				}
+
+				struct linkedit_data_command *signature(reinterpret_cast<struct linkedit_data_command *>(load_command));
+				uint32_t dataoff = mach_header.Swap(signature->dataoff);
+				uint32_t datasize = mach_header.Swap(signature->datasize);
+
+				// An LC_CODE_SIGNATURE that points at nothing (or past the end of
+				// the slice) is no better than no signature at all.
+				if (datasize != 0 && dataoff < sliceSize && datasize <= sliceSize - dataoff) {
+					state = kMachOStateSigned;
+				}
+
+				goto cleanup;
+			}
+		}
+	} catch (const char *exception) {
+		state = kMachOStateNotMachO;
+	}
+
+cleanup:
+	munmap(base, size);
+	return state;
+}
+
 #ifdef DUMP_TEST
 int main(int argc, const char *argv[]) {
 	if (argc < 2) {

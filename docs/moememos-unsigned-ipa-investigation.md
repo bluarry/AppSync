@@ -69,3 +69,30 @@ AppSync 的文档把未签名 IPA 列为支持对象。116.0 的源码对完全�
 1. `pkg-actions.m` / `asu_inject.c` 用 `ROOT_PATH(目录) "/文件名"` 的方式拼接路径。新版 `rootless.h` 把 `ROOT_PATH()` 展开成 libroot 的函数调用（`JBROOT_PATH_CSTRING`）或 GCC statement expression，前者不能再和字符串字面量相邻拼接，后者不能出现在文件作用域初始化里。现在改成把完整路径一次性交给 `ROOT_PATH()`，`asu_inject.c` 的三条路径改为运行时初始化。 [pkg-actions.m](../pkg-actions/pkg-actions.m#L18-L27) [asu_inject.c](../asu_inject/asu_inject.c#L20-L36)
 2. `pkg-actions/Makefile` 与 `asu_inject/Makefile` 里硬写了 `ARCHS = armv7 armv7s arm64`，会覆盖根 Makefile 按 scheme 选好的架构，导致 rootless 出现 `armv7-apple-ios15.0` 这种非法组合。现在删除该行、继承上层 `ARCHS`。
 3. `scripts/ci-setup-theos.sh` 里带一个幂等的兼容补丁：当前 Theos master 的 `makefiles/targets/_common/iphone.mk` 中两行 `LEGACYFLAGS :=` 是 TAB 缩进，在已定义过 `before-*-all::` 规则后会被当成 recipe 执行，导致任何部署目标低于 iOS 9.0 的构建报 `LEGACYFLAGS: command not found`。补丁只去掉这两行的 TAB，上游修好后自动失效。
+
+## 安装成功后启动即闪退（116.2）
+
+116.1 能让未签名 IPA 通过 `installd` 校验并完成安装，但装好的 app 一启动就退出。设备侧取证（iPhone 13，iOS 17.2.1，Dopamine rootless）指向 IPA 本身的两个打包缺陷，与 AppSync 的验签逻辑无关：
+
+```text
+termination: {code:1, namespace:DYLD, indicator:"Library missing",
+  reasons:["Library not loaded: @rpath/Flutter.framework/Flutter",
+           "… /MoeMemos.app/Frameworks/Flutter.framework/Flutter (errno=13)"]}
+```
+
+1. **可执行文件没有执行位。** `MoeMemos-1(1).ipa` 是 FAT/Windows 属性打的包，`zipinfo` 显示 `Runner`、`Flutter.framework/Flutter`、`App.framework/App` 的权限都是 `-rw-a--`（0644，`version made by 6.3`）。装进设备后 dyld 需要 `mmap(PROT_EXEC)`，直接 `EACCES`（`errno=13`）。
+2. **部分 Mach-O 完全没有代码签名。** `MoeMemos-1.0.4-unsigned.ipa` 里 `Runner` 与 `flutter_secure_storage.framework` 没有任何 CodeDirectory（`ldid -h` 报 “requre a signed binary”），`App.framework/App` 也没有执行位。设备上直接运行会得到：
+
+   ```text
+   Reason: … 'App.framework/App' (code signature in … not valid for use in process:
+     mapped file has no cdhash, completely unsigned? Code has to be at least ad-hoc signed.)
+   ```
+
+   `App.framework/App` 不在 `Runner` 的 `LC_LOAD_DYLIB` 里（只有 `Flutter.framework/Flutter` 和 `flutter_secure_storage` 是链接期依赖），它是 Flutter 运行时 `dlopen` 的 AOT 快照；加载失败就会在 `FlutterView` 初始化里 `abort()`，对应 16:23 的崩溃栈。
+
+修复方式（`AppSyncUnified-installd.x` 的 `ASU_preparePayload`）：在读取 entitlements / 计算 cdhash 之前先处理安装暂存目录里的 bundle：
+
+- 目录一律 0755；`machoCodeSignatureState()` 判定为 Mach-O 的文件一律 0755（其它文件只补读权限，不动已有执行位）；
+- 判定为「没有可用 `LC_CODE_SIGNATURE`」的 Mach-O，调用越狱自带的 `/var/jb/usr/bin/ldid -S<entitlements>` 补 ad-hoc 签名，entitlements 用 `application-identifier` + `keychain-access-groups` + `get-task-allow` 合成，保证 keychain 类插件（如 flutter_secure_storage）能用；`ldid` 不存在或 `posix_spawn` 被沙盒拒绝时只记日志，安装流程照旧。
+
+对应的临时验证包（设备上生成，直接放到 `/var/mobile/Documents/`）：`MoeMemos-1.0.7-fixed.ipa`（仅修权限并重新 ad-hoc 签名，保留原 entitlements 信息）与 `MoeMemos-1.0.4-adhoc.ipa`（全部 Mach-O 用合成 entitlements ad-hoc 签名）。
