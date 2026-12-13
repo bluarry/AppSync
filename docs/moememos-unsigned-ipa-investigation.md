@@ -95,4 +95,13 @@ termination: {code:1, namespace:DYLD, indicator:"Library missing",
 - 目录一律 0755；`machoCodeSignatureState()` 判定为 Mach-O 的文件一律 0755（其它文件只补读权限，不动已有执行位）；
 - 判定为「没有可用 `LC_CODE_SIGNATURE`」的 Mach-O，就地补一份 ad-hoc 签名：由 `signer.cpp` 自己按 ldid 的结构生成 CodeDirectory（SHA-256 页哈希 + entitlements 特殊槽）与 SuperBlob，重写 `LC_CODE_SIGNATURE` / `__LINKEDIT` 后写回文件。不依赖设备上是否存在 `ldid`，也不 `posix_spawn` 任何外部程序；entitlements 用 `application-identifier` + `keychain-access-groups` + `get-task-allow` 合成，保证 keychain 类插件（如 flutter_secure_storage）能用。 [signer.cpp](../AppSyncUnified-installd/signer.cpp)
 
+> **116.3 回滚了这一步。** 设备侧验证发现 `signer.cpp` 会 mis-sign 且在某些输入上直接段错误（`sign: OK` 之后紧跟 `Segmentation fault: 11`），对已签名的文件还会沿用旧 CDHash；`SecStaticCodeCheckValidity` 对它的产物返回 `-67045`。用这种签名装出来的 app 一启动就把系统的 launchd 拖进 panic（`initiated task: pid 1: launchd`，`exit reason namespace 2`），所以 116.3 只保留权限规范化，签名留给「在 PC 侧用参考实现验证过之后」再做。
+
+设备侧的 panic 记录（2026-12-13 19:40:40，用户点击图标后 25 秒）：
+
+```text
+panic(cpu 4 caller ...):  initproc exited -- exit reason namespace 2 subcode 0xa
+Panicked task ...: 2188 pages, 5 threads: pid 1: launchd
+```
+
 对应的临时验证包（设备上生成，直接放到 `/var/mobile/Documents/`）：`MoeMemos-1.0.7-fixed.ipa`（仅修权限并重新 ad-hoc 签名，保留原 entitlements 信息）与 `MoeMemos-1.0.4-adhoc.ipa`（全部 Mach-O 用合成 entitlements ad-hoc 签名）。

@@ -7,7 +7,6 @@
 
 #import "cdhash.h"
 #import "dump.h"
-#import "signer.h"
 
 // Minimal Cydia Substrate header
 typedef const void *MSImageRef;
@@ -73,44 +72,12 @@ static const uint8_t kSecSigningCertificate[] = {0x30, 0x82, 0x03, 0x83, 0x30, 0
  *      code directory at all. The kernel refuses to map executable pages from
  *      an image that is "completely unsigned".
  *
- * So normalise permissions and ad-hoc sign whatever is still unsigned before
- * libmis ever looks at the bundle. The signature is produced in process by
- * signer.cpp (a self-contained ldid-style signer); nothing on the device has to
- * provide an `ldid` binary for this to work.
+ * So normalise the payload's permissions before libmis ever looks at the
+ * bundle. Signing an image that has no code directory at all is deliberately
+ * NOT done here: a broken rewrite is far worse than a refusal, and the payload
+ * has to be signed by whoever produces the .ipa until an in-process signer has
+ * been proven against a reference implementation.
  */
-
-static BOOL ASU_entitlementValueIsSafe(NSString *value) {
-	NSCharacterSet *unsafe = [NSCharacterSet characterSetWithCharactersInString:@"<>&\"'"];
-	return [value rangeOfCharacterFromSet:unsafe].location == NSNotFound;
-}
-
-// The entitlements we sign a payload with. Including application-identifier and
-// keychain-access-groups keeps keychain-backed plugins working
-// (flutter_secure_storage, for instance), which an entitlement-less ad-hoc
-// signature would break.
-static NSString *ASU_synthesizedEntitlementsXML(NSString *bundleIdentifier) {
-	static NSString *emptyEntitlements = nil;
-	if (bundleIdentifier == nil || !ASU_entitlementValueIsSafe(bundleIdentifier)) {
-		if (emptyEntitlements == nil) {
-			emptyEntitlements = [@"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-				"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-				"<plist version=\"1.0\">\n<dict/>\n</plist>\n" copy];
-		}
-		return emptyEntitlements;
-	}
-
-	return [NSString stringWithFormat:
-		@"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-		 "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-		 "<plist version=\"1.0\">\n"
-		 "<dict>\n"
-		 "\t<key>application-identifier</key>\n\t<string>%@</string>\n"
-		 "\t<key>keychain-access-groups</key>\n\t<array>\n\t\t<string>%@</string>\n\t\t<string>com.apple.token</string>\n\t</array>\n"
-		 "\t<key>get-task-allow</key>\n\t<true/>\n"
-		 "</dict>\n"
-		 "</plist>\n",
-		bundleIdentifier, bundleIdentifier];
-}
 
 static void ASU_preparePayload(NSString *bundlePath, NSString *bundleIdentifier) {
 	if (bundlePath == nil) {
@@ -176,25 +143,19 @@ static void ASU_preparePayload(NSString *bundlePath, NSString *bundleIdentifier)
 		return;
 	}
 
-	// Sign in process: requiring an ldid binary on the device is not an option,
-	// so the signature is produced by our own implementation.
-	NSString *entitlements = ASU_synthesizedEntitlementsXML(bundleIdentifier);
-	NSString *signingIdentifier = bundleIdentifier != nil ? bundleIdentifier : bundlePath.lastPathComponent;
-
-	NSUInteger signedCount = 0;
-	for (NSString *executablePath in unsignedExecutables) {
-		if (asuAdhocSignMachO(executablePath.fileSystemRepresentation,
-				signingIdentifier.UTF8String,
-				entitlements.UTF8String,
-				(size_t) [entitlements lengthOfBytesUsingEncoding:NSUTF8StringEncoding])) {
-			chmod(executablePath.fileSystemRepresentation, 0755);
-			signedCount++;
-		}
-	}
-
-	if (signedCount > 0) {
-		LOG(@"Ad-hoc signed %lu unsigned executable(s) in %@.", (unsigned long) signedCount, bundlePath);
-	}
+	/*
+	 * Do NOT rewrite the payload's binaries here.
+	 *
+	 * An earlier build ad-hoc signed unsigned executables in place; that code
+	 * turned out to mis-sign images (and crashed on some inputs), which left
+	 * installed apps unlaunchable and could take launchd down with them. Until
+	 * the signer has been validated against a reference implementation, the
+	 * tweak only fixes permissions and reports what it found: iOS cannot exec
+	 * or dlopen an image that has no code directory at all, so an .ipa whose
+	 * payload is completely unsigned still has to be signed before installing.
+	 */
+	LOG(@"%@ contains %lu executable(s) without a code signature; iOS can only load ad-hoc signed code, so these need to be signed before installation.",
+		bundlePath, (unsigned long) unsignedExecutables.count);
 
 	[unsignedExecutables release];
 }
