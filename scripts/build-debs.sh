@@ -12,6 +12,9 @@
 # from (or anywhere inside) the repository checkout.
 
 set -euo pipefail
+trap 'echo "build-debs.sh: failed at line ${LINENO} (exit $?)" >&2' ERR
+
+echo "==> build-debs.sh: ${BASH_VERSION:-unknown bash} in $(pwd) for ${OSTYPE:-unknown}"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
