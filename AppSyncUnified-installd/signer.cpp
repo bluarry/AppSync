@@ -88,7 +88,10 @@ const uint32_t kMagicCodeDirectory = 0xfade0c02;
 const uint32_t kMagicEmbeddedEntitlements = 0xfade7171;
 
 const uint32_t kSlotCodeDirectory = 0;
+const uint32_t kSlotRequirements = 2;
 const uint32_t kSlotEntitlements = 5;
+const uint32_t kMagicRequirements = 0xfade0c00;
+const uint32_t kMagicRequirement = 0xfade0c01;
 
 const uint32_t kPageShift = 12;
 const size_t kPageSize = 1 << kPageShift;
@@ -97,6 +100,7 @@ const uint8_t kHashTypeSHA256 = 2;
 const size_t kHashSize = CC_SHA256_DIGEST_LENGTH;
 
 // ldid's kSecCodeExecSeg* bits, which end up in the CodeDirectory.
+const uint32_t kCodeSignatureAdhoc = 0x0002;
 const uint64_t kExecSegMainBinary = 0x001;
 const uint64_t kExecSegAllowUnsigned = 0x010;
 
@@ -351,10 +355,14 @@ bool asuAdhocSignMachO(const char *path, const char *identifier, const char *ent
 
 	const size_t codeDirectoryBlobSize = sizeof(struct Blob) + sizeof(struct CodeDirectory) + identifierLength
 		+ (size_t) specialSlots * kHashSize + (size_t) codeSlots * kHashSize;
+	// A designated requirement as a "true" expression: iOS expects the slot to
+	// be present, and the kernel does not evaluate it for ad-hoc code.
+	const size_t requirementBlobSize = sizeof(struct Blob) + 2 * sizeof(uint32_t);
+	const size_t requirementsBlobSize = sizeof(struct SuperBlob) + sizeof(struct BlobIndex) + requirementBlobSize;
 	const size_t entitlementsBlobSize = entitlementsXml == NULL ? 0 : sizeof(struct Blob) + entitlementsLength;
-	const size_t indexCount = entitlementsXml == NULL ? 1 : 2;
+	const size_t indexCount = entitlementsXml == NULL ? 2 : 3;
 	const size_t superBlobSize = sizeof(struct SuperBlob) + indexCount * sizeof(struct BlobIndex)
-		+ codeDirectoryBlobSize + entitlementsBlobSize;
+		+ codeDirectoryBlobSize + requirementsBlobSize + entitlementsBlobSize;
 	const size_t signatureSize = AlignUp(superBlobSize, 0x10);
 
 	// Rebuild the load command list: drop any LC_CODE_SIGNATURE, make __LINKEDIT
@@ -486,15 +494,20 @@ bool asuAdhocSignMachO(const char *path, const char *identifier, const char *ent
 	const size_t firstBlobOffset = indexesOffset + indexCount * sizeof(struct BlobIndex);
 
 	const size_t codeDirectoryOffset = firstBlobOffset;
-	const size_t entitlementsOffset = codeDirectoryOffset + codeDirectoryBlobSize;
+	const size_t requirementsOffset = codeDirectoryOffset + codeDirectoryBlobSize;
+	const size_t entitlementsOffset = requirementsOffset + requirementsBlobSize;
 
 	Write32BE(output, indexesOffset + offsetof(struct BlobIndex, type), kSlotCodeDirectory);
 	Write32BE(output, indexesOffset + offsetof(struct BlobIndex, offset), (uint32_t) (codeDirectoryOffset - signatureOffset));
 
+	const size_t requirementsIndex = indexesOffset + sizeof(struct BlobIndex);
+	Write32BE(output, requirementsIndex + offsetof(struct BlobIndex, type), kSlotRequirements);
+	Write32BE(output, requirementsIndex + offsetof(struct BlobIndex, offset), (uint32_t) (requirementsOffset - signatureOffset));
+
 	if (entitlementsXml != NULL) {
-		const size_t secondIndex = indexesOffset + sizeof(struct BlobIndex);
-		Write32BE(output, secondIndex + offsetof(struct BlobIndex, type), kSlotEntitlements);
-		Write32BE(output, secondIndex + offsetof(struct BlobIndex, offset), (uint32_t) (entitlementsOffset - signatureOffset));
+		const size_t entitlementsIndex = requirementsIndex + sizeof(struct BlobIndex);
+		Write32BE(output, entitlementsIndex + offsetof(struct BlobIndex, type), kSlotEntitlements);
+		Write32BE(output, entitlementsIndex + offsetof(struct BlobIndex, offset), (uint32_t) (entitlementsOffset - signatureOffset));
 	}
 
 	// --- entitlements blob -------------------------------------------------
@@ -533,10 +546,32 @@ bool asuAdhocSignMachO(const char *path, const char *identifier, const char *ent
 	fields->codeLimit64 = Swap64(0);
 	fields->execSegBase = Swap64((uint64_t) (executableStart == SIZE_MAX ? 0 : executableStart));
 	fields->execSegLimit = Swap64((uint64_t) (executableEnd > executableStart ? executableEnd - executableStart : 0));
-	fields->execSegFlags = Swap64((filetype == MH_EXECUTE ? kExecSegMainBinary : 0) | kExecSegAllowUnsigned);
+	fields->execSegFlags = Swap64(0);
 
 	memcpy(output.data() + codeDirectoryStructOffset, directory.data(), directory.size());
 	memcpy(output.data() + identifierOffset, identifier, identifierLength);
+
+	// --- requirements blob -------------------------------------------------
+	{
+		// CSMAGIC_REQUIREMENTS { CSMAGIC_REQUIREMENT { exprForm, opTrue } }
+		Write32BE(output, requirementsOffset + offsetof(struct Blob, magic), kMagicRequirements);
+		Write32BE(output, requirementsOffset + offsetof(struct Blob, length), (uint32_t) requirementsBlobSize);
+		Write32BE(output, requirementsOffset + offsetof(struct SuperBlob, count), 1);
+
+		const size_t requirementsIndex = requirementsOffset + sizeof(struct SuperBlob);
+		Write32BE(output, requirementsIndex + offsetof(struct BlobIndex, type), 3);
+		Write32BE(output, requirementsIndex + offsetof(struct BlobIndex, offset), (uint32_t) (sizeof(struct SuperBlob) + sizeof(struct BlobIndex)));
+
+		const size_t requirementOffset = requirementsOffset + sizeof(struct SuperBlob) + sizeof(struct BlobIndex);
+		Write32BE(output, requirementOffset + offsetof(struct Blob, magic), kMagicRequirement);
+		Write32BE(output, requirementOffset + offsetof(struct Blob, length), (uint32_t) requirementBlobSize);
+		Write32BE(output, requirementOffset + sizeof(struct Blob), 1);        // exprForm
+		Write32BE(output, requirementOffset + sizeof(struct Blob) + 4, 1);    // opTrue
+
+		uint8_t digest[kHashSize];
+		CC_SHA256(output.data() + requirementsOffset, (CC_LONG) requirementsBlobSize, digest);
+		memcpy(output.data() + codeHashesOffset - (size_t) kSlotRequirements * kHashSize, digest, kHashSize);
+	}
 
 	// Special slot 5: hash of the entitlements blob, stored before the code
 	// hashes exactly like ldid places it.

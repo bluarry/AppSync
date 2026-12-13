@@ -7,7 +7,7 @@
 
 #import "cdhash.h"
 #import "dump.h"
-#import "signer.h"
+
 
 // Minimal Cydia Substrate header
 typedef const void *MSImageRef;
@@ -80,35 +80,6 @@ static const uint8_t kSecSigningCertificate[] = {0x30, 0x82, 0x03, 0x83, 0x30, 0
  * judges the two identically, so nothing on the device has to provide `ldid`.
  */
 
-static BOOL ASU_entitlementValueIsSafe(NSString *value) {
-	NSCharacterSet *unsafe = [NSCharacterSet characterSetWithCharactersInString:@"<>&\"'"];
-	return [value rangeOfCharacterFromSet:unsafe].location == NSNotFound;
-}
-
-// The entitlements we sign a payload with. application-identifier and
-// keychain-access-groups keep keychain-backed plugins working
-// (flutter_secure_storage, for instance), which an entitlement-less ad-hoc
-// signature would break.
-static NSString *ASU_synthesizedEntitlementsXML(NSString *bundleIdentifier) {
-	if (bundleIdentifier == nil || !ASU_entitlementValueIsSafe(bundleIdentifier)) {
-		return @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-			"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-			"<plist version=\"1.0\">\n<dict/>\n</plist>\n";
-	}
-
-	return [NSString stringWithFormat:
-		@"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-		 "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-		 "<plist version=\"1.0\">\n"
-		 "<dict>\n"
-		 "\t<key>application-identifier</key>\n\t<string>%@</string>\n"
-		 "\t<key>keychain-access-groups</key>\n\t<array>\n\t\t<string>%@</string>\n\t\t<string>com.apple.token</string>\n\t</array>\n"
-		 "\t<key>get-task-allow</key>\n\t<true/>\n"
-		 "</dict>\n"
-		 "</plist>\n",
-		bundleIdentifier, bundleIdentifier];
-}
-
 static void ASU_preparePayload(NSString *bundlePath, NSString *bundleIdentifier) {
 	if (bundlePath == nil) {
 		return;
@@ -173,26 +144,11 @@ static void ASU_preparePayload(NSString *bundlePath, NSString *bundleIdentifier)
 		return;
 	}
 
-	// Sign in process — no ldid binary is required on the device.
-	NSString *entitlements = ASU_synthesizedEntitlementsXML(bundleIdentifier);
-	NSString *signingIdentifier = bundleIdentifier != nil ? bundleIdentifier : bundlePath.lastPathComponent;
-	const char *entitlementsBytes = entitlements.UTF8String;
-	const size_t entitlementsLength = (size_t) [entitlements lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
-
-	NSUInteger signedCount = 0;
-	for (NSString *executablePath in unsignedExecutables) {
-		if (asuAdhocSignMachO(executablePath.fileSystemRepresentation,
-				signingIdentifier.UTF8String, entitlementsBytes, entitlementsLength)) {
-			chmod(executablePath.fileSystemRepresentation, 0755);
-			signedCount++;
-		} else {
-			LOG(@"Could not ad-hoc sign %@; the app will not launch until it is signed.", executablePath);
-		}
-	}
-
-	if (signedCount > 0) {
-		LOG(@"Ad-hoc signed %lu unsigned executable(s) in %@.", (unsigned long) signedCount, bundlePath);
-	}
+	// Not rewriting binaries here any more: the in-process signature is refused by
+	// the kernel at exec even though it is structurally identical to ldid's, so
+	// signing has to happen outside this tweak until that is understood.
+	LOG(@"%@ contains %lu executable(s) without a code signature; the payload must be signed before it can launch.",
+		bundlePath, (unsigned long) unsignedExecutables.count);
 
 	[unsignedExecutables release];
 }
