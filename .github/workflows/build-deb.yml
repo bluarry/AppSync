@@ -48,6 +48,11 @@ jobs:
           brew list dpkg >/dev/null 2>&1 || brew install dpkg
           brew list xz >/dev/null 2>&1 || brew install xz
 
+      - name: Ensure the GitHub CLI is available
+        run: |
+          command -v gh >/dev/null 2>&1 || brew install gh
+          gh --version
+
       - name: Build .deb packages
         run: |
           ./scripts/build-debs.sh debs-out
@@ -123,17 +128,14 @@ jobs:
 
           # Drop stale packages from earlier commits so the release only ever
           # carries the artifacts of the commit it points at.
-          shopt -s nullglob
-          deployed=()
-          for deb in debs-out/*.deb; do
-            deployed+=("$(basename "${deb}")")
-          done
-
-          mapfile -t assets < <(gh release view "${RELEASE_TAG}" --json assets --jq '.assets[].name')
-          for name in "${assets[@]}"; do
+          # NOTE: macOS runners ship bash 3.2, so no mapfile / bash 4 syntax.
+          while IFS= read -r name; do
+            if [[ -z "${name}" ]]; then
+              continue
+            fi
             keep=0
-            for deb_name in "${deployed[@]}"; do
-              if [[ "${name}" == "${deb_name}" ]]; then
+            for deb in debs-out/*.deb; do
+              if [[ "${name}" == "$(basename "${deb}")" ]]; then
                 keep=1
                 break
               fi
@@ -141,4 +143,4 @@ jobs:
             if [[ "${keep}" -eq 0 ]]; then
               gh release delete-asset "${RELEASE_TAG}" "${name}" --yes
             fi
-          done
+          done < <(gh release view "${RELEASE_TAG}" --json assets --jq '.assets[].name')
