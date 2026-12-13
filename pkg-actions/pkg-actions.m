@@ -15,6 +15,10 @@
 
 #define DPKG_PATH ROOT_PATH("/var/lib/dpkg/info/ai.akemi.appsyncunified.list")
 
+#define ASU_SIGND_LABEL "ai.akemi.asu_sign"
+#define ASU_SIGND_PLIST ROOT_PATH("/Library/LaunchDaemons/ai.akemi.asu_sign.plist")
+#define ASU_SIGND_BINARY ROOT_PATH("/usr/bin/asu_signd")
+
 #define L_LAUNCHDAEMON_PATH "/Library/LaunchDaemons"
 #define SL_LAUNCHDAEMON_PATH "/System" L_LAUNCHDAEMON_PATH
 
@@ -49,7 +53,36 @@ static const char *determine_launchctl_path() {
 	return ROOT_PATH("/bin/launchctl");
 }
 
-static int run_launchctl(const char *path, const char *cmd, bool is_installd) {
+#ifdef POSTINST
+// Installs the launchd job for the payload-signing daemon. It is written here
+// rather than shipped as a layout file so the paths are right for both the
+// rootful and the rootless package layout.
+static void write_signd_plist(void) {
+	NSString *plistPath = [NSString stringWithUTF8String:ASU_SIGND_PLIST];
+	NSString *binaryPath = [NSString stringWithUTF8String:ASU_SIGND_BINARY];
+	if (plistPath == nil || binaryPath == nil) {
+		printf("Could not resolve the asu_sign paths.\n");
+		return;
+	}
+
+	NSDictionary *job = @{
+		@"Label": @"ai.akemi.asu_sign",
+		@"ProgramArguments": @[ binaryPath ],
+		@"RunAtLoad": @YES,
+		@"KeepAlive": @YES,
+		@"ThrottleInterval": @15,
+	};
+
+	if ([job writeToFile:plistPath atomically:YES]) {
+		chmod(ASU_SIGND_PLIST, 0644);
+		printf("Wrote %s\n", ASU_SIGND_PLIST);
+	} else {
+		printf("Could not write %s\n", ASU_SIGND_PLIST);
+	}
+}
+
+#endif
+ int run_launchctl(const char *path, const char *cmd, bool is_installd) {
 	LOG("run_launchctl() %s %s\n", cmd, path);
 	const char *args[] = { determine_launchctl_path(), cmd, path, NULL };
 	return run_posix_spawn(args);
@@ -125,6 +158,19 @@ int main(int argc, const char **argv) {
 					unlink(ASU_INJECT_PLIST_PATH);
 				}
 			}
+		#endif
+
+		#ifdef POSTINST
+			// Payload signing daemon: install it, then (re)load it.
+			write_signd_plist();
+			printf("Unloading any previous asu_sign LaunchDaemon…\n");
+			run_launchctl(ASU_SIGND_PLIST, "unload", false);
+			printf("Loading the asu_sign LaunchDaemon…\n");
+			run_launchctl(ASU_SIGND_PLIST, "load", false);
+		#else
+			printf("Unloading the asu_sign LaunchDaemon…\n");
+			run_launchctl(ASU_SIGND_PLIST, "unload", false);
+			unlink(ASU_SIGND_PLIST);
 		#endif
 
 		printf("****** AppSync Unified installation complete! ******\n");
