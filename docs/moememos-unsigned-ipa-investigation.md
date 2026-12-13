@@ -93,6 +93,6 @@ termination: {code:1, namespace:DYLD, indicator:"Library missing",
 修复方式（`AppSyncUnified-installd.x` 的 `ASU_preparePayload`）：在读取 entitlements / 计算 cdhash 之前先处理安装暂存目录里的 bundle：
 
 - 目录一律 0755；`machoCodeSignatureState()` 判定为 Mach-O 的文件一律 0755（其它文件只补读权限，不动已有执行位）；
-- 判定为「没有可用 `LC_CODE_SIGNATURE`」的 Mach-O，调用越狱自带的 `/var/jb/usr/bin/ldid -S<entitlements>` 补 ad-hoc 签名，entitlements 用 `application-identifier` + `keychain-access-groups` + `get-task-allow` 合成，保证 keychain 类插件（如 flutter_secure_storage）能用；`ldid` 不存在或 `posix_spawn` 被沙盒拒绝时只记日志，安装流程照旧。
+- 判定为「没有可用 `LC_CODE_SIGNATURE`」的 Mach-O，就地补一份 ad-hoc 签名：由 `signer.cpp` 自己按 ldid 的结构生成 CodeDirectory（SHA-256 页哈希 + entitlements 特殊槽）与 SuperBlob，重写 `LC_CODE_SIGNATURE` / `__LINKEDIT` 后写回文件。不依赖设备上是否存在 `ldid`，也不 `posix_spawn` 任何外部程序；entitlements 用 `application-identifier` + `keychain-access-groups` + `get-task-allow` 合成，保证 keychain 类插件（如 flutter_secure_storage）能用。 [signer.cpp](../AppSyncUnified-installd/signer.cpp)
 
 对应的临时验证包（设备上生成，直接放到 `/var/mobile/Documents/`）：`MoeMemos-1.0.7-fixed.ipa`（仅修权限并重新 ad-hoc 签名，保留原 entitlements 信息）与 `MoeMemos-1.0.4-adhoc.ipa`（全部 Mach-O 用合成 entitlements ad-hoc 签名）。

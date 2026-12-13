@@ -2,13 +2,12 @@
 #import <rootless.h>
 #import <version.h>
 
-#import <spawn.h>
 #import <sys/stat.h>
-#import <sys/wait.h>
 #import <unistd.h>
 
 #import "cdhash.h"
 #import "dump.h"
+#import "signer.h"
 
 // Minimal Cydia Substrate header
 typedef const void *MSImageRef;
@@ -75,52 +74,32 @@ static const uint8_t kSecSigningCertificate[] = {0x30, 0x82, 0x03, 0x83, 0x30, 0
  *      an image that is "completely unsigned".
  *
  * So normalise permissions and ad-hoc sign whatever is still unsigned before
- * libmis ever looks at the bundle. Signing uses the ldid shipped with the
- * jailbreak bootstrap; if it is missing we still fix permissions and let the
- * normal fakesigning path do what it can.
+ * libmis ever looks at the bundle. The signature is produced in process by
+ * signer.cpp (a self-contained ldid-style signer); nothing on the device has to
+ * provide an `ldid` binary for this to work.
  */
-
-static NSString *ASU_ldidPath(void) {
-	static NSString *ldidPath = nil;
-	static dispatch_once_t onceToken;
-	dispatch_once(&onceToken, ^{
-		NSArray *candidates = [NSArray arrayWithObjects:
-			@"/var/jb/usr/bin/ldid",
-			@"/usr/bin/ldid",
-			@"/var/jb/usr/local/bin/ldid",
-			nil];
-		NSFileManager *fileManager = [NSFileManager defaultManager];
-		for (NSString *candidate in candidates) {
-			if ([fileManager isExecutableFileAtPath:candidate]) {
-				ldidPath = [candidate retain];
-				break;
-			}
-		}
-	});
-	return ldidPath;
-}
 
 static BOOL ASU_entitlementValueIsSafe(NSString *value) {
 	NSCharacterSet *unsafe = [NSCharacterSet characterSetWithCharactersInString:@"<>&\"'"];
 	return [value rangeOfCharacterFromSet:unsafe].location == NSNotFound;
 }
 
-// Writes a plist describing the identity we are about to sign the payload with.
-// The application-identifier keeps keychain access working for apps that expect
-// it (flutter_secure_storage, for instance), which an entitlement-less ad-hoc
+// The entitlements we sign a payload with. Including application-identifier and
+// keychain-access-groups keeps keychain-backed plugins working
+// (flutter_secure_storage, for instance), which an entitlement-less ad-hoc
 // signature would break.
-static NSString *ASU_writeSynthesizedEntitlements(NSString *bundleIdentifier) {
+static NSString *ASU_synthesizedEntitlementsXML(NSString *bundleIdentifier) {
+	static NSString *emptyEntitlements = nil;
 	if (bundleIdentifier == nil || !ASU_entitlementValueIsSafe(bundleIdentifier)) {
-		return nil;
+		if (emptyEntitlements == nil) {
+			emptyEntitlements = [@"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+				"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+				"<plist version=\"1.0\">\n<dict/>\n</plist>\n" copy];
+		}
+		return emptyEntitlements;
 	}
 
-	NSString *directory = NSTemporaryDirectory();
-	if (directory == nil || directory.length == 0) {
-		directory = @"/tmp";
-	}
-
-	NSString *path = [directory stringByAppendingPathComponent:@"AppSyncUnified-signing-entitlements.plist"];
-	NSString *xml = [NSString stringWithFormat:
+	return [NSString stringWithFormat:
 		@"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
 		 "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
 		 "<plist version=\"1.0\">\n"
@@ -131,42 +110,6 @@ static NSString *ASU_writeSynthesizedEntitlements(NSString *bundleIdentifier) {
 		 "</dict>\n"
 		 "</plist>\n",
 		bundleIdentifier, bundleIdentifier];
-
-	if (![xml writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:NULL]) {
-		LOG(@"Could not write the entitlements used for ad-hoc signing.");
-		return nil;
-	}
-
-	return path;
-}
-
-static BOOL ASU_adhocSignFile(NSString *ldid, NSString *entitlementsPath, NSString *filePath) {
-	NSString *signFlag = [@"-S" stringByAppendingString:entitlementsPath];
-
-	const char *argv[4];
-	argv[0] = ldid.UTF8String;
-	argv[1] = signFlag.UTF8String;
-	argv[2] = filePath.UTF8String;
-	argv[3] = NULL;
-
-	pid_t pid = 0;
-	int spawnStatus = posix_spawn(&pid, argv[0], NULL, NULL, (char * const *) argv, NULL);
-	if (spawnStatus != 0) {
-		LOG(@"posix_spawn(ldid) failed for %@ (%d).", filePath, spawnStatus);
-		return NO;
-	}
-
-	int waitStatus = 0;
-	if (waitpid(pid, &waitStatus, 0) < 0) {
-		LOG(@"waitpid(ldid) failed for %@.", filePath);
-		return NO;
-	}
-
-	BOOL succeeded = WIFEXITED(waitStatus) && WEXITSTATUS(waitStatus) == 0;
-	if (!succeeded) {
-		LOG(@"ldid failed for %@ (status 0x%x).", filePath, waitStatus);
-	}
-	return succeeded;
 }
 
 static void ASU_preparePayload(NSString *bundlePath, NSString *bundleIdentifier) {
@@ -233,28 +176,17 @@ static void ASU_preparePayload(NSString *bundlePath, NSString *bundleIdentifier)
 		return;
 	}
 
-	NSString *ldid = ASU_ldidPath();
-	if (ldid == nil) {
-		LOG(@"%lu executable(s) in %@ are unsigned, but ldid is not available to fix that.",
-			(unsigned long) unsignedExecutables.count, bundlePath);
-		[unsignedExecutables release];
-		return;
-	}
-
-	NSString *entitlementsPath = ASU_writeSynthesizedEntitlements(bundleIdentifier);
-	NSString *signFlagPath = entitlementsPath;
-	if (signFlagPath == nil) {
-		// Signing without entitlements is still better than leaving the image
-		// unloadable; keychain-backed features may not work afterwards.
-		NSString *directory = NSTemporaryDirectory() ?: @"/tmp";
-		signFlagPath = [directory stringByAppendingPathComponent:@"AppSyncUnified-empty-entitlements.plist"];
-		[@"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict/></plist>\n"
-			writeToFile:signFlagPath atomically:NO encoding:NSUTF8StringEncoding error:NULL];
-	}
+	// Sign in process: requiring an ldid binary on the device is not an option,
+	// so the signature is produced by our own implementation.
+	NSString *entitlements = ASU_synthesizedEntitlementsXML(bundleIdentifier);
+	NSString *signingIdentifier = bundleIdentifier != nil ? bundleIdentifier : bundlePath.lastPathComponent;
 
 	NSUInteger signedCount = 0;
 	for (NSString *executablePath in unsignedExecutables) {
-		if (ASU_adhocSignFile(ldid, signFlagPath, executablePath)) {
+		if (asuAdhocSignMachO(executablePath.fileSystemRepresentation,
+				signingIdentifier.UTF8String,
+				entitlements.UTF8String,
+				(size_t) [entitlements lengthOfBytesUsingEncoding:NSUTF8StringEncoding])) {
 			chmod(executablePath.fileSystemRepresentation, 0755);
 			signedCount++;
 		}
@@ -262,13 +194,6 @@ static void ASU_preparePayload(NSString *bundlePath, NSString *bundleIdentifier)
 
 	if (signedCount > 0) {
 		LOG(@"Ad-hoc signed %lu unsigned executable(s) in %@.", (unsigned long) signedCount, bundlePath);
-	}
-
-	if (entitlementsPath != nil) {
-		unlink(entitlementsPath.fileSystemRepresentation);
-	}
-	if (signFlagPath != entitlementsPath) {
-		unlink(signFlagPath.fileSystemRepresentation);
 	}
 
 	[unsignedExecutables release];
