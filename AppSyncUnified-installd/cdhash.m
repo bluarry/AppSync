@@ -352,6 +352,38 @@ compute_cdhash(const void *file, size_t size, void *cdhash) {
 	return false;
 }
 
+/*
+ * Derive a stable cdhash for an executable that carries no code signature at
+ * all. A completely unsigned Mach-O has no LC_CODE_SIGNATURE, so there is no
+ * code directory to hash — but installd still expects a CdHash in the signing
+ * information it is handed. Hash the mapped image itself instead, which gives
+ * a deterministic value for a given binary.
+ */
+static bool
+compute_synthetic_cdhash(const void *file, size_t size, void *cdhash) {
+	if (file == NULL || size == 0) {
+		return false;
+	}
+
+	CC_SHA256_CTX ctx;
+	CC_SHA256_Init(&ctx);
+
+	const uint8_t *cursor = file;
+	size_t remaining = size;
+	while (remaining > 0) {
+		// CC_LONG is 32 bits, so feed the digest in bounded chunks.
+		size_t chunk = remaining > (64u << 20) ? (64u << 20) : remaining;
+		CC_SHA256_Update(&ctx, cursor, (CC_LONG) chunk);
+		cursor += chunk;
+		remaining -= chunk;
+	}
+
+	uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+	CC_SHA256_Final(digest, &ctx);
+	memcpy(cdhash, digest, CS_CDHASH_LEN);
+	return true;
+}
+
 bool
 find_cdhash(const char *path, amfid_cdhash_t *cdhash) {
 	bool success = false;
@@ -383,6 +415,13 @@ find_cdhash(const char *path, amfid_cdhash_t *cdhash) {
 	DEBUG_TRACE(3, "file[0] = %llx", *(uint64_t *)file);
 	// Compute the cdhash.
 	success = compute_cdhash(file, size, cdhash);
+	if (!success) {
+		// Unsigned (or otherwise signature-less) executable: fall back to a
+		// deterministic hash of the image itself so the signing information
+		// handed to installd still carries a CdHash.
+		ERROR("No usable code signature in \"%s\"; deriving a synthetic cdhash instead", path);
+		success = compute_synthetic_cdhash(file, size, cdhash);
+	}
 
 	munmap(file, size);
 fail_1:

@@ -44,6 +44,123 @@ static const uint8_t kSecSigningCertificate[] = {0x30, 0x82, 0x03, 0x83, 0x30, 0
 #define kSecSigningCertificateLength sizeof(kSecSigningCertificate)
 #define kSecSubjectCStr "Apple iPhone OS Application Signing"
 
+static NSString *ASU_bundleIdentifierForBundlePath(NSString *path) {
+	NSString *bundleIdentifier = [[NSBundle bundleWithPath:path] bundleIdentifier];
+	if (bundleIdentifier.length > 0) {
+		return bundleIdentifier;
+	}
+
+	// The bundle is too broken for NSBundle to parse its Info.plist (or the
+	// payload has none at all) — fall back to the .app directory name so an
+	// application-identifier can still be synthesised for it.
+	NSString *lastComponent = [[path stringByStandardizingPath] lastPathComponent];
+	if (lastComponent.length == 0) {
+		return nil;
+	}
+
+	bundleIdentifier = [lastComponent stringByDeletingPathExtension];
+	if (bundleIdentifier.length == 0) {
+		return nil;
+	}
+
+	LOG(@"Falling back to the bundle directory name for the bundle identifier: %@", bundleIdentifier);
+	return bundleIdentifier;
+}
+
+static NSString *ASU_executablePathForBundlePath(NSString *path) {
+	NSString *executablePath = [[NSBundle bundleWithPath:path] executablePath];
+	NSArray *paths = [executablePath pathComponents];
+	if (paths.count > 0 && [paths.lastObject isEqualToString:@"Cydia"]) {
+		NSMutableArray *newPaths = [NSMutableArray arrayWithArray:paths];
+		newPaths[newPaths.count - 1] = @"MobileCydia";
+		executablePath = [NSString pathWithComponents:newPaths];
+	}
+	return executablePath;
+}
+
+static NSString *ASU_binaryPathForBundlePath(NSString *path) {
+	NSString *executablePath = ASU_executablePathForBundlePath(path);
+	if (executablePath.length > 0) {
+		return executablePath;
+	}
+
+	NSDictionary *appBundleInfoPlist = [NSDictionary dictionaryWithContentsOfFile:[path stringByAppendingPathComponent:@"Info.plist"]];
+	NSString *executableName = [appBundleInfoPlist objectForKey:@"CFBundleExecutable"];
+	if ([executableName isKindOfClass:[NSString class]] && executableName.length > 0) {
+		return [path stringByAppendingPathComponent:executableName];
+	}
+
+	return nil;
+}
+
+// Returns a mutable dictionary of the executable's embedded entitlements. An
+// empty dictionary is returned for an executable that carries no code
+// signature at all, or one whose entitlements cannot be parsed — callers must
+// always be able to fall back to a synthesised application-identifier.
+static NSMutableDictionary *ASU_embeddedEntitlementsForExecutablePath(NSString *executablePath) {
+	NSMutableDictionary *entitlements = [[NSMutableDictionary alloc] init];
+
+	if (executablePath == nil) {
+		return entitlements;
+	}
+
+	NSMutableData *data = [NSMutableData data];
+	int ret = copyEntitlementDataFromFile(executablePath.UTF8String, (CFMutableDataRef) data);
+	if (ret != kCopyEntSuccess) {
+		LOG(@"Failed to fetch entitlements: %@", (NSString *) entErrorString(ret));
+		return entitlements;
+	}
+
+	if (data.length == 0) {
+		LOG(@"The executable carries no embedded entitlements (it is not signed at all).");
+		return entitlements;
+	}
+
+	NSError *error = nil;
+	id plist = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:&error];
+	if ([plist isKindOfClass:[NSDictionary class]]) {
+		[entitlements addEntriesFromDictionary:(NSDictionary *) plist];
+	} else {
+		LOG(@"Embedded entitlements are not a property list dictionary, ignoring them: %@", error);
+	}
+
+	return entitlements;
+}
+
+/*
+ * installd's _validateApplicationIdentifierForNewBundleSigningInfo: rejects
+ * any bundle whose signing information does not carry an
+ * application-identifier entitlement, and it does so *after* the signature
+ * check has already been dealt with — so AppSync cannot help unless the field
+ * exists.
+ *
+ * A fully unsigned IPA has no LC_CODE_SIGNATURE, which means there is nowhere
+ * to read an application-identifier from, and libmis' own signing information
+ * for it contains no entitlements at all. Synthesise the entitlement from the
+ * bundle itself instead, mirroring what the system does for a normally signed
+ * app ("<team-identifier>.<bundle-identifier>").
+ */
+static void ASU_addApplicationIdentifierIfMissing(NSMutableDictionary *entitlements, NSString *bundleIdentifier) {
+	if (entitlements == nil || bundleIdentifier == nil) {
+		return;
+	}
+
+	if ([entitlements objectForKey:@"application-identifier"] != nil) {
+		return;
+	}
+
+	NSString *applicationIdentifier = nil;
+	id teamIdentifier = [entitlements objectForKey:@"com.apple.developer.team-identifier"];
+	if ([teamIdentifier isKindOfClass:[NSString class]] && [(NSString *) teamIdentifier length] > 0) {
+		applicationIdentifier = [NSString stringWithFormat:@"%@.%@", teamIdentifier, bundleIdentifier];
+	} else {
+		applicationIdentifier = bundleIdentifier;
+	}
+
+	[entitlements setObject:applicationIdentifier forKey:@"application-identifier"];
+	LOG(@"Synthesised application-identifier == %@", applicationIdentifier);
+}
+
 static void copyIdentifierAndEntitlements(NSString *path, NSString **identifier, NSDictionary **info) {
 	if (path == nil || identifier == NULL || info == NULL) {
 		LOG(@"copyIdentifierAndEntitlements: All arguments are NULL, returning.");
@@ -51,40 +168,21 @@ static void copyIdentifierAndEntitlements(NSString *path, NSString **identifier,
 	}
 
 	LOG(@"Bundle path == %@", path);
-	NSBundle *bundle = [NSBundle bundleWithPath:path];
 
-	NSString *bundleIdentifier = [bundle bundleIdentifier];
+	NSString *bundleIdentifier = ASU_bundleIdentifierForBundlePath(path);
 	if (bundleIdentifier != nil) {
-		*identifier = [[NSString alloc] initWithString:bundleIdentifier];
+		*identifier = [bundleIdentifier copy];
 		LOG(@"Bundle ID == %@", bundleIdentifier);
 	}
 
-	NSString *executablePath = [bundle executablePath];
-	NSArray *paths = [executablePath pathComponents];
-	if (paths.count > 0 && [paths.lastObject isEqualToString:@"Cydia"]) {
-		NSMutableArray *newPaths = [NSMutableArray arrayWithArray:paths];
-		newPaths[newPaths.count - 1] = @"MobileCydia";
-		executablePath = [NSString pathWithComponents:newPaths];
-	}
+	NSString *executablePath = ASU_executablePathForBundlePath(path);
 	LOG(@"Bundle executable path == %@", executablePath);
 
-	NSMutableData *data = [NSMutableData data];
-	int ret = copyEntitlementDataFromFile(executablePath.UTF8String, (CFMutableDataRef) data);
-	if (ret == kCopyEntSuccess) {
-		NSError *error;
-		NSDictionary *plist = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:&error];
-		NSMutableDictionary *mutableInfo = [[NSMutableDictionary alloc] initWithDictionary:plist];
-		if ([mutableInfo objectForKey:@"application-identifier"] == nil) {
-			if ([mutableInfo objectForKey:@"com.apple.developer.team-identifier"] != nil) {
-				[mutableInfo setObject:[NSString stringWithFormat:@"%@.%@", [mutableInfo objectForKey:@"com.apple.developer.team-identifier"], bundleIdentifier] forKey:@"application-identifier"];
-			} else {
-				[mutableInfo setObject:bundleIdentifier forKey:@"application-identifier"];
-			}
-		}
-		*info = [mutableInfo copy];
-	} else {
-		LOG(@"Failed to fetch entitlements: %@", (NSString *) entErrorString(ret));
-	}
+	NSMutableDictionary *entitlements = ASU_embeddedEntitlementsForExecutablePath(executablePath);
+	ASU_addApplicationIdentifierIfMissing(entitlements, bundleIdentifier);
+
+	*info = [entitlements copy];
+	[entitlements release];
 }
 
 DECL_FUNC(SecCertificateCreateWithData, SecCertificateRef, CFAllocatorRef allocator, CFDataRef data) {
@@ -152,10 +250,9 @@ static uintptr_t ASU_MISValidateSignatureAndCopyInfo(NSString *path, NSDictionar
 
 			amfid_cdhash_t computedCdHash = {};
 
-			NSDictionary *appBundleInfoPlist = [NSDictionary dictionaryWithContentsOfFile:[NSString stringWithFormat:@"%@/Info.plist", path]];
-			NSString *binaryPath = [NSString stringWithFormat:@"%@/%@", path, [appBundleInfoPlist objectForKey:@"CFBundleExecutable"]];
+			NSString *binaryPath = ASU_binaryPathForBundlePath(path);
 
-			if (find_cdhash([binaryPath UTF8String], &computedCdHash)) {
+			if (binaryPath != nil && find_cdhash([binaryPath UTF8String], &computedCdHash)) {
 				[fakeInfo setObject:[NSData dataWithBytes:computedCdHash length:sizeof(computedCdHash)] forKey:@"CdHash"];
 			}
 			
@@ -177,6 +274,54 @@ static uintptr_t ASU_MISValidateSignatureAndCopyInfo(NSString *path, NSDictionar
 	} else {
 		LOG(@"Original signing information is valid, proceeding without generating fake signing information…");
 		LOG(@"Original signing information == %@", *info);
+
+		/*
+		 * libmis also hands back *partially* formed signing information in some
+		 * cases — an embedded signature that exists but cannot be used (an
+		 * expired certificate, a broken code directory, a signature that no
+		 * longer matches the binary, …). installd still demands
+		 * application-identifier at the verification stage in that situation,
+		 * so fill in only the gaps that are actually missing and leave every
+		 * other field the system reported untouched.
+		 */
+		NSDictionary *existingEntitlements = [*info objectForKey:@"Entitlements"];
+		BOOL missingApplicationIdentifier = ![existingEntitlements isKindOfClass:[NSDictionary class]] || [existingEntitlements objectForKey:@"application-identifier"] == nil;
+		BOOL missingCdHash = [*info objectForKey:@"CdHash"] == nil;
+		BOOL missingSigningID = [*info objectForKey:@"SigningID"] == nil;
+
+		if (missingApplicationIdentifier || missingCdHash || missingSigningID) {
+			NSMutableDictionary *repairedInfo = [[NSMutableDictionary alloc] initWithDictionary:*info];
+			NSString *bundleIdentifier = ASU_bundleIdentifierForBundlePath(path);
+
+			if (missingSigningID && bundleIdentifier != nil) {
+				[repairedInfo setObject:bundleIdentifier forKey:@"SigningID"];
+			}
+
+			if (missingApplicationIdentifier) {
+				NSMutableDictionary *repairedEntitlements = nil;
+				if ([existingEntitlements isKindOfClass:[NSDictionary class]]) {
+					repairedEntitlements = [[NSMutableDictionary alloc] initWithDictionary:existingEntitlements];
+				} else {
+					repairedEntitlements = [[NSMutableDictionary alloc] init];
+				}
+
+				ASU_addApplicationIdentifierIfMissing(repairedEntitlements, bundleIdentifier);
+
+				[repairedInfo setObject:repairedEntitlements forKey:@"Entitlements"];
+				[repairedEntitlements release];
+			}
+
+			if (missingCdHash) {
+				NSString *binaryPath = ASU_binaryPathForBundlePath(path);
+				amfid_cdhash_t computedCdHash = {};
+				if (binaryPath != nil && find_cdhash([binaryPath UTF8String], &computedCdHash)) {
+					[repairedInfo setObject:[NSData dataWithBytes:computedCdHash length:sizeof(computedCdHash)] forKey:@"CdHash"];
+				}
+			}
+
+			*info = repairedInfo;
+			LOG(@"Repaired signing information == %@", *info);
+		}
 	}
 	return 0;
 }

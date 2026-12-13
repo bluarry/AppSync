@@ -394,37 +394,77 @@ int copyEntitlementDataFromFile(const char *path, CFMutableDataRef output) {
 	int result = kCopyEntUnknown;
 	try {
 		FatHeader fat_header(base, size);
-		struct linkedit_data_command *signature(NULL);
 
 		_foreach (mach_header, fat_header.GetMachHeaders()) {
+			uint8_t *slice = reinterpret_cast<uint8_t *>(mach_header.GetBase());
+			size_t sliceSize = mach_header.GetSize();
+
 			_foreach (load_command, mach_header.GetLoadCommands()) {
 				uint32_t cmd(mach_header.Swap(load_command->cmd));
-				if (cmd == LC_CODE_SIGNATURE) {
-					signature = reinterpret_cast<struct linkedit_data_command *>(load_command);
-					if (signature != NULL) {			   
-						uint32_t data = mach_header.Swap(signature->dataoff);
+				if (cmd != LC_CODE_SIGNATURE) {
+					continue;
+				}
 
-						uint8_t *top = reinterpret_cast<uint8_t *>(mach_header.GetBase());
-						uint8_t *blob = top + data;
-						struct SuperBlob *super = reinterpret_cast<struct SuperBlob *>(blob);
+				struct linkedit_data_command *signature(reinterpret_cast<struct linkedit_data_command *>(load_command));
+				uint32_t dataoff = mach_header.Swap(signature->dataoff);
+				uint32_t datasize = mach_header.Swap(signature->datasize);
 
-						if ((super->count) > 0) {
-							for (size_t index(0); index != Swap(super->count); ++index) {
-								if (Swap(super->index[index].type) == CSSLOT_ENTITLEMENTS) {
-									uint32_t begin = Swap(super->index[index].offset);
-									struct Blob *entitlements = reinterpret_cast<struct Blob *>(blob + begin);
-									CFDataAppendBytes(output, (const uint8_t *) (entitlements + 1), Swap(entitlements->length) - sizeof(struct Blob));
-								}
-							}
+				// Never trust the embedded offsets — a truncated or hostile code
+				// signature blob must not be able to read past the mapped file.
+				if (dataoff > sliceSize || datasize > sliceSize - dataoff || datasize < sizeof(struct SuperBlob)) {
+					continue;
+				}
+
+				uint8_t *blob = slice + dataoff;
+				struct SuperBlob *super = reinterpret_cast<struct SuperBlob *>(blob);
+
+				if (datasize - sizeof(struct SuperBlob) >= sizeof(struct BlobIndex)) {
+					uint32_t count = Swap(super->count);
+					if (count > (datasize - sizeof(struct SuperBlob)) / sizeof(struct BlobIndex)) {
+						count = 0;
+					}
+
+					for (uint32_t index(0); index != count; ++index) {
+						if (Swap(super->index[index].type) != CSSLOT_ENTITLEMENTS) {
+							continue;
 						}
 
-						result = kCopyEntSuccess;
-						goto cleanup;
+						uint32_t begin = Swap(super->index[index].offset);
+						if (begin > datasize || datasize - begin < sizeof(struct Blob)) {
+							continue;
+						}
+
+						struct Blob *entitlements = reinterpret_cast<struct Blob *>(blob + begin);
+						uint32_t length = Swap(entitlements->length);
+						if (length < sizeof(struct Blob) || length > datasize - begin) {
+							continue;
+						}
+
+						CFDataAppendBytes(output, (const UInt8 *) (entitlements + 1), (CFIndex) (length - sizeof(struct Blob)));
 					}
 				}
+
+				result = kCopyEntSuccess;
+				goto cleanup;
 			}
 		}
 
+		/*
+		 * We got here because the file parsed as a valid Mach-O (FatHeader
+		 * throws "unknown Mach-O magic" for anything else) but carries no
+		 * LC_CODE_SIGNATURE load command at all — that is exactly what a
+		 * completely unsigned executable looks like.
+		 *
+		 * This is not a parse failure: such a binary simply has no embedded
+		 * entitlements to copy, so report success with an empty payload.
+		 * Returning kCopyEntUnknown here used to make the caller drop its
+		 * entitlements dictionary entirely, which made installd reject every
+		 * fully unsigned IPA with:
+		 *
+		 *   _validateApplicationIdentifierForNewBundleSigningInfo:error: 988:
+		 *   Application is missing the application-identifier entitlement.
+		 */
+		result = kCopyEntSuccess;
 	} catch (const char *exception) {
 #ifdef DEBUG
 		if (exception != NULL) {
