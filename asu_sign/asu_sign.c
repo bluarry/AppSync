@@ -1,28 +1,11 @@
-/*
- * asu_signd — AppSync Unified payload signer.
- *
- * iOS refuses to exec an app whose main executable carries no usable code
- * directory, and the trust cache Dopamine exposes is not what gates that
- * (installd's faked signing information only covers the install-time check).
- * This daemon closes the gap after the fact: it watches the app container
- * directory and ad-hoc signs the payload of every installed app with the ldid
- * bundled at /usr/bin/asu_ldid, then registers each cdhash with the jailbreak's
- * root trust cache via libjailbreak (or jbctl when present).
- *
- * Signing is done here rather than inside the installd tweak so that it runs
- * outside installd's sandbox, and so that apps installed while the daemon was
- * not running are repaired on the next pass.
- */
-
 #include <CommonCrypto/CommonDigest.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <arpa/inet.h>
 #include <dirent.h>
-#include <dlfcn.h>
-#include <limits.h>
-#include <stdarg.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <spawn.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +22,10 @@
 #define ASU_APP_ROOT "/private/var/containers/Bundle/Application"
 #define ASU_MARKER ".asu-signed"
 #define ASU_LOG ROOT_PATH("/var/tmp/asu_signd.log")
+
+// launchd gives this job a small per-process memory budget (it was jetsam-killed
+// with JETSAM_REASON_MEMORY_PERPROCESSLIMIT when it read whole images and
+// dlopen()ed libjailbreak), so everything here streams headers only.
 
 extern char **environ;
 
@@ -59,81 +46,40 @@ static void Log(const char *format, ...) {
 	fflush(gLog);
 }
 
-typedef void (*TrustCacheAddFunction)(const void *cdhash, uint64_t length);
-static TrustCacheAddFunction gTrustCacheAdd = NULL;
-
-static void ResolveTrustCache(void) {
-	if (gTrustCacheAdd != NULL) {
-		return;
+static bool ReadAt(FILE *file, long offset, void *buffer, size_t length) {
+	if (offset < 0) {
+		return false;
 	}
-	void *handle = dlopen("/var/jb/usr/lib/libjailbreak.dylib", RTLD_LAZY);
-	if (handle == NULL) {
-		handle = dlopen("/usr/lib/libjailbreak.dylib", RTLD_LAZY);
-	}
-	if (handle == NULL) {
-		return;
-	}
-	gTrustCacheAdd = (TrustCacheAddFunction) dlsym(handle, "jbclient_root_trustcache_add_cdhash");
+	return fseek(file, offset, SEEK_SET) == 0 && fread(buffer, 1, length, file) == length;
 }
 
 static void RegisterCdhash(const uint8_t cdhash[20]) {
-	if (gTrustCacheAdd != NULL) {
-		ResolveTrustCache();
-	}
-	if (gTrustCacheAdd != NULL) {
-		gTrustCacheAdd(cdhash, 20);
-		return;
-	}
-
-	// Fall back to the jbctl CLI (Dopamine) when the library is not exportable.
 	char hex[41];
 	for (int i = 0; i < 20; ++i) {
 		snprintf(hex + i * 2, 3, "%02x", cdhash[i]);
 	}
 
 	pid_t child = 0;
-	const char *arguments[] = { "/usr/bin/jbctl", "trustcache", "add", hex, NULL };
-	const char *jbctlRootless[] = { "/var/jb/usr/bin/jbctl", "trustcache", "add", hex, NULL };
+	const char *rootless[] = { ROOT_PATH("/usr/bin/jbctl"), "trustcache", "add", hex, NULL };
+	const char *rootful[] = { "/usr/bin/jbctl", "trustcache", "add", hex, NULL };
 
-	int status = posix_spawn(&child, jbctlRootless[0], NULL, NULL, (char * const *) jbctlRootless, environ);
+	if (access(rootless[0], X_OK) != 0 && access(rootful[0], X_OK) != 0) {
+		return; // no jbctl on this jailbreak; the signature alone is enough
+	}
+
+	int status = posix_spawn(&child, rootless[0], NULL, NULL, (char * const *) rootless, environ);
 	if (status != 0) {
-		status = posix_spawn(&child, arguments[0], NULL, NULL, (char * const *) arguments, environ);
+		status = posix_spawn(&child, rootful[0], NULL, NULL, (char * const *) rootful, environ);
 	}
 	if (status == 0) {
 		waitpid(child, NULL, 0);
 	}
 }
 
-
 static bool HasSuffix(const char *name, const char *suffix) {
 	size_t nameLength = strlen(name);
 	size_t suffixLength = strlen(suffix);
 	return nameLength > suffixLength && strcmp(name + nameLength - suffixLength, suffix) == 0;
-}
-
-// Reads the first four bytes; true when they look like a Mach-O / fat image.
-static bool IsMachO(const char *path) {
-	int fd = open(path, O_RDONLY);
-	if (fd == -1) {
-		return false;
-	}
-	uint32_t magic = 0;
-	ssize_t got = read(fd, &magic, sizeof(magic));
-	close(fd);
-	if (got != (ssize_t) sizeof(magic)) {
-		return false;
-	}
-	switch (magic) {
-		case 0xfeedface:   // MH_MAGIC
-		case 0xfeedfacf:   // MH_MAGIC_64
-		case 0xcefaedfe:   // MH_CIGAM
-		case 0xcffaedfe:   // MH_CIGAM_64
-		case 0xcafebabe:   // FAT_MAGIC
-		case 0xbebafeca:   // FAT_CIGAM
-			return true;
-		default:
-			return false;
-	}
 }
 
 static bool ReadFile(const char *path, uint8_t **data, size_t *size) {
@@ -158,117 +104,37 @@ static bool ReadFile(const char *path, uint8_t **data, size_t *size) {
 	return *size == (size_t) length;
 }
 
-// SHA-256 over the primary CodeDirectory blob, i.e. the cdhash the kernel uses.
-static bool ComputeCdhash(const char *path, uint8_t cdhash[20]) {
-	uint8_t *data = NULL;
-	size_t size = 0;
-	if (!ReadFile(path, &data, &size) || size < 32) {
-		free(data);
-		return false;
-	}
-
-	bool found = false;
-	uint32_t magic = 0;
-	memcpy(&magic, data, 4);
-	if (magic != 0xfeedfacf) {
-		free(data);
-		return false; // thin arm64 only; fat images are handled by ldid
-	}
-
-	uint32_t ncmds = 0;
-	uint32_t sizeofcmds = 0;
-	memcpy(&ncmds, data + 16, 4);
-	memcpy(&sizeofcmds, data + 20, 4);
-
-	size_t walk = 0;
-	uint32_t signatureOffset = 0;
-	uint32_t signatureSize = 0;
-	for (uint32_t i = 0; i < ncmds; ++i) {
-		if (32 + walk + 8 > size) {
-			break;
-		}
-		uint32_t cmd = 0;
-		uint32_t cmdsize = 0;
-		memcpy(&cmd, data + 32 + walk, 4);
-		memcpy(&cmdsize, data + 32 + walk + 4, 4);
-		if (cmdsize < 8) {
-			break;
-		}
-		if (cmd == 0x1d) { // LC_CODE_SIGNATURE
-			memcpy(&signatureOffset, data + 32 + walk + 8, 4);
-			memcpy(&signatureSize, data + 32 + walk + 12, 4);
-			found = true;
-			break;
-		}
-		walk += cmdsize;
-	}
-
-	if (!found || signatureOffset + signatureSize > size || signatureSize < 12) {
-		free(data);
-		return false;
-	}
-
-	const uint8_t *super = data + signatureOffset;
-	uint32_t count = 0;
-	memcpy(&count, super + 8, 4);
-	count = ntohl(count);
-
-	size_t indexes = signatureOffset + 12;
-	bool haveCd = false;
-	for (uint32_t i = 0; i < count && indexes + 8 <= size; ++i, indexes += 8) {
-		uint32_t type = ntohl(*(uint32_t *) (data + indexes));
-		uint32_t offset = ntohl(*(uint32_t *) (data + indexes + 4));
-		if (type != 0) {
-			continue;
-		}
-		if (signatureOffset + offset + 8 > size) {
-			break;
-		}
-		const uint8_t *blob = data + signatureOffset + offset;
-		uint32_t length = ntohl(*(uint32_t *) (blob + 4));
-		if (length < 8 || signatureOffset + offset + length > size) {
-			break;
-		}
-		uint8_t digest[CC_SHA256_DIGEST_LENGTH];
-		CC_SHA256(blob, (CC_LONG) length, digest);
-		memcpy(cdhash, digest, 20);
-		haveCd = true;
-		break;
-	}
-
-	free(data);
-	return haveCd;
-}
-
-// True when the image already carries any LC_CODE_SIGNATURE. Such images are
-// left alone: Apple's own apps and published-signed apps live in the same
-// container directory, and re-signing them would break them.
+// Walks the load commands of a thin arm64 image, streaming only what it needs.
+// Returns true when the image carries LC_CODE_SIGNATURE.
 static bool HasCodeSignature(const char *path) {
-	uint8_t *data = NULL;
-	size_t size = 0;
-	if (!ReadFile(path, &data, &size) || size < 32) {
-		free(data);
+	FILE *file = fopen(path, "rb");
+	if (file == NULL) {
 		return false;
 	}
+
 	uint32_t magic = 0;
-	memcpy(&magic, data, 4);
-	if (magic != 0xfeedfacf) {
-		free(data);
-		return true; // not a thin arm64 image; leave it to ldid/others
+	if (!ReadAt(file, 0, &magic, 4)) {
+		fclose(file);
+		return false;
 	}
+	if (magic != 0xfeedfacf) {
+		// Not a thin arm64 image (fat/system image): leave it untouched.
+		fclose(file);
+		return true;
+	}
+
 	uint32_t ncmds = 0;
-	memcpy(&ncmds, data + 16, 4);
+	if (!ReadAt(file, 16, &ncmds, 4)) {
+		fclose(file);
+		return false;
+	}
+
+	long walk = 32;
 	bool found = false;
-	size_t walk = 0;
 	for (uint32_t i = 0; i < ncmds; ++i) {
-		if (32 + walk + 8 > size) {
-			break;
-		}
 		uint32_t cmd = 0;
 		uint32_t cmdsize = 0;
-		memcpy(&cmd, data + 32 + walk, 4);
-		memcpy(&cmdsize, data + 32 + walk + 4, 4);
-		if (cmdsize < 8) {
+		if (!ReadAt(file, walk, &cmd, 4) || !ReadAt(file, walk + 4, &cmdsize, 4) || cmdsize < 8) {
 			break;
 		}
 		if (cmd == 0x1d) {
@@ -277,9 +143,101 @@ static bool HasCodeSignature(const char *path) {
 		}
 		walk += cmdsize;
 	}
-	free(data);
+
+	fclose(file);
 	return found;
 }
+
+// SHA-256 over the primary CodeDirectory blob (what the kernel calls the
+// cdhash), reading only the signature area.
+static bool ComputeCdhash(const char *path, uint8_t cdhash[20]) {
+	FILE *file = fopen(path, "rb");
+	if (file == NULL) {
+		return false;
+	}
+
+	uint32_t magic = 0;
+	uint32_t ncmds = 0;
+	if (!ReadAt(file, 0, &magic, 4) || magic != 0xfeedfacf || !ReadAt(file, 16, &ncmds, 4)) {
+		fclose(file);
+		return false;
+	}
+
+	long walk = 32;
+	uint32_t signatureOffset = 0;
+	uint32_t signatureSize = 0;
+	bool found = false;
+	for (uint32_t i = 0; i < ncmds; ++i) {
+		uint32_t cmd = 0;
+		uint32_t cmdsize = 0;
+		if (!ReadAt(file, walk, &cmd, 4) || !ReadAt(file, walk + 4, &cmdsize, 4) || cmdsize < 8) {
+			break;
+		}
+		if (cmd == 0x1d) {
+			ReadAt(file, walk + 8, &signatureOffset, 4);
+			ReadAt(file, walk + 12, &signatureSize, 4);
+			found = true;
+			break;
+		}
+		walk += cmdsize;
+	}
+
+	if (!found || signatureSize < 12) {
+		fclose(file);
+		return false;
+	}
+
+	uint32_t count = 0;
+	if (!ReadAt(file, (long) signatureOffset + 8, &count, 4)) {
+		fclose(file);
+		return false;
+	}
+	count = ntohl(count);
+	if (count > 256) {
+		fclose(file);
+		return false;
+	}
+
+	bool haveCd = false;
+	for (uint32_t i = 0; i < count; ++i) {
+		uint32_t type = 0;
+		uint32_t offset = 0;
+		if (!ReadAt(file, (long) signatureOffset + 12 + (long) i * 8, &type, 4) ||
+			!ReadAt(file, (long) signatureOffset + 16 + (long) i * 8, &offset, 4)) {
+			break;
+		}
+		if (ntohl(type) != 0) {
+			continue;
+		}
+
+		uint32_t length = 0;
+		if (!ReadAt(file, (long) signatureOffset + (long) ntohl(offset) + 4, &length, 4)) {
+			break;
+		}
+		length = ntohl(length);
+		if (length < 8 || length > 65536) {
+			break;
+		}
+
+		uint8_t *blob = (uint8_t *) malloc(length);
+		if (blob == NULL) {
+			break;
+		}
+		bool read = ReadAt(file, (long) signatureOffset + (long) ntohl(offset), blob, length);
+		if (read) {
+			uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+			CC_SHA256(blob, (CC_LONG) length, digest);
+			memcpy(cdhash, digest, 20);
+			haveCd = true;
+		}
+		free(blob);
+		break;
+	}
+
+	fclose(file);
+	return haveCd;
+}
+
 static bool RunLdid(const char *entitlementsPath, const char *binaryPath) {
 	char signFlag[PATH_MAX];
 	snprintf(signFlag, sizeof(signFlag), "-S%s", entitlementsPath);
@@ -350,25 +308,41 @@ static bool ReadBundleIdentifier(const char *bundlePath, char *identifier, size_
 	return ok;
 }
 
-static void SignFile(const char *entitlementsPath, const char *path, size_t *signedCount, size_t *registeredCount) {
-	if (!IsMachO(path)) {
-		return;
-	}
-	chmod(path, 0755);
-	if (!RunLdid(entitlementsPath, path)) {
-		Log("  ldid failed: %s", path);
-		return;
-	}
-	(*signedCount)++;
+static bool ReadBundleExecutable(const char *bundlePath, char *name, size_t length) {
+	char infoPath[PATH_MAX];
+	snprintf(infoPath, sizeof(infoPath), "%s/Info.plist", bundlePath);
 
-	uint8_t cdhash[20];
-	if (ComputeCdhash(path, cdhash)) {
-		RegisterCdhash(cdhash);
-		(*registeredCount)++;
+	uint8_t *data = NULL;
+	size_t size = 0;
+	if (!ReadFile(infoPath, &data, &size)) {
+		return false;
 	}
+
+	CFDataRef cfData = CFDataCreate(NULL, data, (CFIndex) size);
+	free(data);
+	if (cfData == NULL) {
+		return false;
+	}
+
+	CFPropertyListRef plist = CFPropertyListCreateWithData(NULL, cfData, kCFPropertyListImmutable, NULL, NULL);
+	CFRelease(cfData);
+	if (plist == NULL) {
+		return false;
+	}
+
+	bool ok = false;
+	if (CFGetTypeID(plist) == CFDictionaryGetTypeID()) {
+		CFStringRef value = CFDictionaryGetValue((CFDictionaryRef) plist, CFSTR("CFBundleExecutable"));
+		if (value != NULL && CFGetTypeID(value) == CFStringGetTypeID()) {
+			ok = CFStringGetCString(value, name, (CFIndex) length, kCFStringEncodingUTF8);
+		}
+	}
+
+	CFRelease(plist);
+	return ok;
 }
 
-static void SignTree(const char *entitlementsPath, const char *root, size_t *signedCount, size_t *registeredCount, int depth) {
+static void SignTree(const char *entitlementsPath, const char *root, size_t *signedCount, int depth) {
 	if (depth > 8) {
 		return;
 	}
@@ -379,7 +353,7 @@ static void SignTree(const char *entitlementsPath, const char *root, size_t *sig
 
 	struct dirent *entry = NULL;
 	while ((entry = readdir(directory)) != NULL) {
-		if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+		if (entry->d_name[0] == '.') {
 			continue;
 		}
 		char path[PATH_MAX];
@@ -390,16 +364,40 @@ static void SignTree(const char *entitlementsPath, const char *root, size_t *sig
 			continue;
 		}
 		if (S_ISDIR(info.st_mode)) {
-			SignTree(entitlementsPath, path, signedCount, registeredCount, depth + 1);
-		} else if (S_ISREG(info.st_mode)) {
-			if (HasSuffix(entry->d_name, ".plist") || HasSuffix(entry->d_name, ".dat") ||
-				HasSuffix(entry->d_name, ".car") || HasSuffix(entry->d_name, ".json") ||
-				HasSuffix(entry->d_name, ".png") || HasSuffix(entry->d_name, ".otf") ||
-				HasSuffix(entry->d_name, ".frag") || HasSuffix(entry->d_name, ".bin") ||
-				HasSuffix(entry->d_name, ".Z") || HasSuffix(entry->d_name, ".storyboardc")) {
-				continue;
-			}
-			SignFile(entitlementsPath, path, signedCount, registeredCount);
+			SignTree(entitlementsPath, path, signedCount, depth + 1);
+			continue;
+		}
+		if (!S_ISREG(info.st_mode)) {
+			continue;
+		}
+
+		// Cheap filters first: only executable-looking files are candidates.
+		if (HasSuffix(entry->d_name, ".plist") || HasSuffix(entry->d_name, ".png") ||
+			HasSuffix(entry->d_name, ".car") || HasSuffix(entry->d_name, ".json") ||
+			HasSuffix(entry->d_name, ".otf") || HasSuffix(entry->d_name, ".frag") ||
+			HasSuffix(entry->d_name, ".bin") || HasSuffix(entry->d_name, ".dat") ||
+			HasSuffix(entry->d_name, ".Z") || HasSuffix(entry->d_name, ".strings") ||
+			HasSuffix(entry->d_name, ".nib") || HasSuffix(entry->d_name, ".storyboardc") ||
+			HasSuffix(entry->d_name, ".xcprivacy") || HasSuffix(entry->d_name, ".modulemap") ||
+			HasSuffix(entry->d_name, ".h")) {
+			continue;
+		}
+
+		if (HasCodeSignature(path)) {
+			chmod(path, 0755);
+			continue; // already signed by its publisher
+		}
+
+		if (!RunLdid(entitlementsPath, path)) {
+			Log("  ldid failed: %s", path);
+			continue;
+		}
+		chmod(path, 0755);
+		(*signedCount)++;
+
+		uint8_t cdhash[20];
+		if (ComputeCdhash(path, cdhash)) {
+			RegisterCdhash(cdhash);
 		}
 	}
 
@@ -427,44 +425,19 @@ static void ProcessBundle(const char *bundlePath) {
 		return;
 	}
 
-	char executablePath[PATH_MAX];
-	snprintf(executablePath, sizeof(executablePath), "%s/Runner", bundlePath);
-	if (access(executablePath, F_OK) != 0) {
-		// Fall back to the declared executable name.
-		char plistPath[PATH_MAX];
-		snprintf(plistPath, sizeof(plistPath), "%s/Info.plist", bundlePath);
-		uint8_t *data = NULL;
-		size_t size = 0;
-		if (!ReadFile(plistPath, &data, &size)) {
-			return;
-		}
-		CFDataRef cfData = CFDataCreate(NULL, data, (CFIndex) size);
-		free(data);
-		CFPropertyListRef plist = cfData ? CFPropertyListCreateWithData(NULL, cfData, kCFPropertyListImmutable, NULL, NULL) : NULL;
-		if (cfData) {
-			CFRelease(cfData);
-		}
-		if (plist == NULL) {
-			return;
-		}
-		CFStringRef value = CFDictionaryGetValue((CFDictionaryRef) plist, CFSTR("CFBundleExecutable"));
-		char name[128] = {0};
-		if (value != NULL) {
-			CFStringGetCString(value, name, sizeof(name), kCFStringEncodingUTF8);
-		}
-		CFRelease(plist);
-		if (name[0] == '\0') {
-			return;
-		}
-		snprintf(executablePath, sizeof(executablePath), "%s/%s", bundlePath, name);
+	char executable[128];
+	if (!ReadBundleExecutable(bundlePath, executable, sizeof(executable))) {
+		return;
 	}
+
+	char executablePath[PATH_MAX];
+	snprintf(executablePath, sizeof(executablePath), "%s/%s", bundlePath, executable);
 
 	if (!BundleNeedsSigning(bundlePath, executablePath)) {
 		return;
 	}
-
 	if (HasCodeSignature(executablePath)) {
-		return; // already signed by its publisher; do not touch it
+		return; // signed by its publisher: never touch it
 	}
 
 	char entitlementsPath[PATH_MAX];
@@ -474,12 +447,11 @@ static void ProcessBundle(const char *bundlePath) {
 	}
 
 	size_t signedCount = 0;
-	size_t registeredCount = 0;
-	SignTree(entitlementsPath, bundlePath, &signedCount, &registeredCount, 0);
+	SignTree(entitlementsPath, bundlePath, &signedCount, 0);
 	unlink(entitlementsPath);
 
 	if (signedCount > 0) {
-		Log("%s: signed %zu image(s), registered %zu cdhash(es)", identifier, signedCount, registeredCount);
+		Log("%s: signed %zu image(s)", identifier, signedCount);
 	}
 
 	char markerPath[PATH_MAX];
@@ -492,38 +464,34 @@ static void ProcessBundle(const char *bundlePath) {
 }
 
 static void ScanOnce(void) {
-	const char *roots[] = { ASU_APP_ROOT, NULL };
-
-	for (int r = 0; roots[r] != NULL; ++r) {
-		DIR *root = opendir(roots[r]);
-		if (root == NULL) {
+	DIR *root = opendir(ASU_APP_ROOT);
+	if (root == NULL) {
+		return;
+	}
+	struct dirent *container = NULL;
+	while ((container = readdir(root)) != NULL) {
+		if (container->d_name[0] == '.') {
 			continue;
 		}
-		struct dirent *container = NULL;
-		while ((container = readdir(root)) != NULL) {
-			if (container->d_name[0] == '.') {
-				continue;
-			}
-			char containerPath[PATH_MAX];
-			snprintf(containerPath, sizeof(containerPath), "%s/%s", roots[r], container->d_name);
+		char containerPath[PATH_MAX];
+		snprintf(containerPath, sizeof(containerPath), "%s/%s", ASU_APP_ROOT, container->d_name);
 
-			DIR *apps = opendir(containerPath);
-			if (apps == NULL) {
+		DIR *apps = opendir(containerPath);
+		if (apps == NULL) {
+			continue;
+		}
+		struct dirent *app = NULL;
+		while ((app = readdir(apps)) != NULL) {
+			if (!HasSuffix(app->d_name, ".app")) {
 				continue;
 			}
-			struct dirent *app = NULL;
-			while ((app = readdir(apps)) != NULL) {
-				if (!HasSuffix(app->d_name, ".app")) {
-					continue;
-				}
-				char bundlePath[PATH_MAX];
-				snprintf(bundlePath, sizeof(bundlePath), "%s/%s", containerPath, app->d_name);
-				ProcessBundle(bundlePath);
-			}
-			closedir(apps);
+			char bundlePath[PATH_MAX];
+			snprintf(bundlePath, sizeof(bundlePath), "%s/%s", containerPath, app->d_name);
+			ProcessBundle(bundlePath);
 		}
-		closedir(root);
+		closedir(apps);
 	}
+	closedir(root);
 }
 
 int main(int argc, char **argv) {
@@ -532,10 +500,8 @@ int main(int argc, char **argv) {
 
 	chmod(ASU_LDID, 0755);
 	Log("=== asu_signd started ===");
-	ResolveTrustCache();
 
-	bool once = getenv("ASU_SIGND_ONCE") != NULL;
-	if (once) {
+	if (getenv("ASU_SIGND_ONCE") != NULL) {
 		ScanOnce();
 		return 0;
 	}
