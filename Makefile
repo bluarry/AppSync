@@ -21,6 +21,7 @@ SUBPROJECTS += AppSyncUnified-FrontBoard
 SUBPROJECTS += pkg-actions
 SUBPROJECTS += asu_inject
 SUBPROJECTS += asu_sign
+SUBPROJECTS += asu_trustd
 
 include $(THEOS_MAKE_PATH)/aggregate.mk
 

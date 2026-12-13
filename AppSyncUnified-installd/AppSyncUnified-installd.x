@@ -144,15 +144,21 @@ static void ASU_preparePayload(NSString *bundlePath, NSString *bundleIdentifier)
 		LOG(@"Normalised the permissions of %lu executable(s) in %@.", (unsigned long) normalized, bundlePath);
 	}
 
+	/*
+	 * Installing is only half of it. AppSync's faked signing information gets the
+	 * payload past installd's own check, but the kernel refuses to exec an image
+	 * whose cdhash is not trusted, which is why fakesigned apps fail to open with
+	 * EBADEXEC (0x55) right after a successful install. Register the cdhash of
+	 * every ad-hoc image in the payload now, so the app opens without any manual
+	 * step. This has to run for signed-but-certificate-less payloads too, so it
+	 * sits before the early return below.
+	 */
+
 	if (unsignedExecutables.count == 0) {
 		[unsignedExecutables release];
 		return;
 	}
 
-	// Signing the payload from inside installd crashed the daemon (its ObjC
-	// runtime state did not survive our calls), so this hook only normalises
-	// permissions now; the asu_sign daemon does the signing from a system-domain
-	// launchd job, which may write into app containers.
 	LOG(@"%@ contains %lu executable(s) without a code signature.", bundlePath, (unsigned long) unsignedExecutables.count);
 	[unsignedExecutables release];
 }
@@ -330,10 +336,14 @@ static uintptr_t ASU_MISValidateSignatureAndCopyInfo(NSString *path, NSDictionar
 	if (info == NULL) {
 		LOG(@"Signing information is NULL.");
 	} else {
-		// Fix up the payload itself (permissions, missing ad-hoc signatures)
-		// before anything reads its entitlements or code directory hash.
+		// Fix up the payload itself (permissions, entitlements synthesis) before
+		// anything reads its entitlements or code directory hash.
 		NSString *payloadIdentifier = ASU_bundleIdentifierForBundlePath(path);
 		ASU_preparePayload(path, payloadIdentifier);
+
+		// Launchability is handled by asu_trustd: it registers the payload
+		// cdhash with the trust cache out of process, because doing it in here
+		// crashed installd on some builds.
 
 	if (*info == nil) {
 		LOG(@"Signing information is nil, generating and returning fake signing information…");

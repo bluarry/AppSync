@@ -449,22 +449,15 @@ int copyEntitlementDataFromFile(const char *path, CFMutableDataRef output) {
 			}
 		}
 
-		/*
-		 * We got here because the file parsed as a valid Mach-O (FatHeader
-		 * throws "unknown Mach-O magic" for anything else) but carries no
-		 * LC_CODE_SIGNATURE load command at all — that is exactly what a
-		 * completely unsigned executable looks like.
-		 *
-		 * This is not a parse failure: such a binary simply has no embedded
-		 * entitlements to copy, so report success with an empty payload.
-		 * Returning kCopyEntUnknown here used to make the caller drop its
-		 * entitlements dictionary entirely, which made installd reject every
-		 * fully unsigned IPA with:
-		 *
-		 *   _validateApplicationIdentifierForNewBundleSigningInfo:error: 988:
-		 *   Application is missing the application-identifier entitlement.
+				/*
+		 * A valid Mach-O with no LC_CODE_SIGNATURE carries no embedded
+		 * entitlements. Report that as "no data" (upstream behaviour): reporting
+		 * success with an empty payload made the caller assemble signing info out
+		 * of nothing, after which installd crashed on the next dictionary lookup.
+		 * The tweak synthesises application-identifier itself, so installing an
+		 * unsigned payload still passes.
 		 */
-		result = kCopyEntSuccess;
+		result = kCopyEntUnknown;
 	} catch (const char *exception) {
 #ifdef DEBUG
 		if (exception != NULL) {

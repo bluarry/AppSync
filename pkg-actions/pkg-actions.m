@@ -15,6 +15,8 @@
 
 #define DPKG_PATH ROOT_PATH("/var/lib/dpkg/info/ai.akemi.appsyncunified.list")
 
+#define ASU_TRUSTD_PLIST ROOT_PATH("/Library/LaunchDaemons/ai.akemi.asu_trustd.plist")
+#define ASU_TRUSTD_BINARY ROOT_PATH("/usr/bin/asu_trustd")
 #define ASU_SIGND_LABEL "ai.akemi.asu_sign"
 #define ASU_SIGND_PLIST ROOT_PATH("/Library/LaunchDaemons/ai.akemi.asu_sign.plist")
 #define ASU_SIGND_BINARY ROOT_PATH("/usr/bin/asu_signd")
@@ -53,6 +55,28 @@ static const char *determine_launchctl_path() {
 	return ROOT_PATH("/bin/launchctl");
 }
 
+#ifdef POSTINST
+// Launchd job for the cdhash registrar. Written here (not shipped as a layout
+// file) so its ProgramArguments are correct for both package layouts.
+static void write_trustd_plist(void) {
+	NSString *plistPath = [NSString stringWithUTF8String:ASU_TRUSTD_PLIST];
+	NSString *binaryPath = [NSString stringWithUTF8String:ASU_TRUSTD_BINARY];
+	if (plistPath == nil || binaryPath == nil) {
+		return;
+	}
+	NSDictionary *job = @{
+		@"Label": @"ai.akemi.asu_trustd",
+		@"ProgramArguments": @[ binaryPath ],
+		@"RunAtLoad": @YES,
+		@"KeepAlive": @YES,
+		@"ThrottleInterval": @15,
+	};
+	if ([job writeToFile:plistPath atomically:YES]) {
+		chmod(ASU_TRUSTD_PLIST, 0644);
+		printf("Wrote %s\n", ASU_TRUSTD_PLIST);
+	}
+}
+#endif
 #ifdef POSTINST
 // Installs the launchd job for the payload-signing daemon. It is written here
 // rather than shipped as a layout file so the paths are right for both the
@@ -161,6 +185,12 @@ int main(int argc, const char **argv) {
 		#endif
 
 		#ifdef POSTINST
+			// cdhash registrar: makes installed fakesigned apps launchable.
+			write_trustd_plist();
+			printf("Loading the asu_trustd LaunchDaemon…\n");
+			run_launchctl(ASU_TRUSTD_PLIST, "unload", false);
+			run_launchctl(ASU_TRUSTD_PLIST, "load", false);
+
 			// The payload-signing daemon is not loaded for now. A job started by
 			// dpkg's postinst always lands in the mobile user domain, and such a
 			// job may not write into app containers (copying a signed image back
@@ -174,6 +204,9 @@ int main(int argc, const char **argv) {
 			snprintf(userDomain, sizeof(userDomain), "user/%u/ai.akemi.asu_sign", (unsigned) getuid());
 			run_launchctl(userDomain, "bootout", false);
 		#else
+			printf("Unloading the asu_trustd LaunchDaemon…\n");
+			run_launchctl(ASU_TRUSTD_PLIST, "unload", false);
+			unlink(ASU_TRUSTD_PLIST);
 			printf("Unloading the asu_sign LaunchDaemon…\n");
 			run_launchctl(ASU_SIGND_PLIST, "unload", false);
 			unlink(ASU_SIGND_PLIST);
