@@ -29,6 +29,23 @@ if [[ -z "$VERSION" ]]; then
 	exit 1
 fi
 
+# Theos resolves an SDK of "latest" to the newest SDK it can see, and on macOS
+# that includes Xcode's own SDKs. Xcode 26's iOS SDK no longer carries 32-bit
+# slices, so a legacy build would silently link without libSystem/libobjc/
+# libc++/CoreFoundation and then fail with hundreds of undefined symbols.
+# Pin the newest patched SDK from $THEOS/sdks instead — those are the ones that
+# keep armv7/armv7s support.
+SDK_VERSION="$(find "${THEOS}/sdks" -maxdepth 1 -name 'iPhoneOS*.sdk' -type d 2>/dev/null \
+	| sed -e 's#.*/iPhoneOS##' -e 's#\.sdk$##' \
+	| sort -V | tail -n1)"
+
+if [[ -z "$SDK_VERSION" ]]; then
+	echo "error: no iPhoneOS*.sdk found in ${THEOS}/sdks" >&2
+	exit 1
+fi
+
+echo "==> Using the iOS ${SDK_VERSION} SDK from ${THEOS}/sdks"
+
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
 
@@ -54,15 +71,16 @@ collect() {
 }
 
 # Switching package schemes requires a clean build tree, so each variant gets
-# its own `make clean` + build cycle.
+# its own `make clean` + build cycle. TARGET is given explicitly so the SDK
+# picked above is used instead of whatever "latest" would resolve to.
 echo "==> Building rootless package (iphoneos-arm64, iOS 15+)"
 make clean
-make package THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1
+make package THEOS_PACKAGE_SCHEME=rootless FINALPACKAGE=1 TARGET="iphone:clang:${SDK_VERSION}:15.0"
 collect '*iphoneos-arm64.deb' 'rootless package'
 
 echo "==> Building rootful package (iphoneos-arm, iOS 5+)"
 make clean
-make package FINALPACKAGE=1
+make package FINALPACKAGE=1 TARGET="iphone:clang:${SDK_VERSION}:5.0"
 collect '*iphoneos-arm.deb' 'rootful package'
 
 # The rootful build additionally emits the transitional "nodelete-*"
