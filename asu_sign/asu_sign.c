@@ -1,3 +1,5 @@
+#include <rootless.h>
+
 #include <CommonCrypto/CommonDigest.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <arpa/inet.h>
@@ -246,13 +248,19 @@ static bool RunLdid(const char *entitlementsPath, const char *binaryPath) {
 	const char *arguments[] = { ASU_LDID, signFlag, binaryPath, NULL };
 	int status = posix_spawn(&child, ASU_LDID, NULL, NULL, (char * const *) arguments, environ);
 	if (status != 0) {
+		Log("  posix_spawn(%s) failed: %d", ASU_LDID, status);
 		return false;
 	}
 	int waitStatus = 0;
 	if (waitpid(child, &waitStatus, 0) < 0) {
+		Log("  waitpid failed for %s", binaryPath);
 		return false;
 	}
-	return WIFEXITED(waitStatus) && WEXITSTATUS(waitStatus) == 0;
+	if (!WIFEXITED(waitStatus) || WEXITSTATUS(waitStatus) != 0) {
+		Log("  ldid exit status 0x%x for %s", waitStatus, binaryPath);
+		return false;
+	}
+	return true;
 }
 
 static bool WriteEntitlements(const char *identifier, char *path, size_t pathLength) {
@@ -499,7 +507,7 @@ int main(int argc, char **argv) {
 	(void) argv;
 
 	chmod(ASU_LDID, 0755);
-	Log("=== asu_signd started ===");
+	Log("=== asu_signd started (ldid=%s, jbctl=%s) ===", ASU_LDID, ROOT_PATH("/usr/bin/jbctl"));
 
 	if (getenv("ASU_SIGND_ONCE") != NULL) {
 		ScanOnce();
