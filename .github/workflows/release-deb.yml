@@ -1,0 +1,90 @@
+name: Release DEB
+
+on:
+  push:
+    tags:
+      - '[0-9]+.[0-9]+'
+      - '[0-9]+.[0-9]+-*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-deb-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-debs:
+    runs-on: macos-latest
+
+    steps:
+      - name: Validate tag format
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ ! "${TAG}" =~ ^[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "Tag '${TAG}' is not supported. Expected formats: 116.1 or 116.1-beta.1"
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches control
+        run: |
+          VERSION=$(tr -d '\r' < control | awk -F': ' '/^Version:/ { print $2; exit }')
+          if [[ -z "${VERSION}" ]]; then
+            echo "Could not read the Version field from control"
+            exit 1
+          fi
+          if [[ "${VERSION}" != "${GITHUB_REF_NAME}" ]]; then
+            echo "Tag '${GITHUB_REF_NAME}' does not match the Version '${VERSION}' declared in control."
+            echo "Bump the Version field (or retag) so the released package version matches the tag."
+            exit 1
+          fi
+
+      - name: Cache Theos installation
+        uses: actions/cache@v4
+        with:
+          path: ~/theos
+          key: theos-macos-${{ runner.arch }}-v1
+          restore-keys: |
+            theos-macos-${{ runner.arch }}-
+
+      - name: Set up Theos
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          chmod +x scripts/ci-setup-theos.sh scripts/build-debs.sh
+          ./scripts/ci-setup-theos.sh
+
+      - name: Install packaging dependencies
+        run: |
+          brew list ldid >/dev/null 2>&1 || brew install ldid
+          brew list dpkg >/dev/null 2>&1 || brew install dpkg
+          brew list xz >/dev/null 2>&1 || brew install xz
+
+      - name: Build .deb packages
+        run: |
+          ./scripts/build-debs.sh debs-out
+
+      - name: Show package metadata
+        run: |
+          for deb in debs-out/*.deb; do
+            echo "::group::${deb}"
+            dpkg-deb -I "${deb}"
+            echo "::endgroup::"
+          done
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: appsync-unified-debs-v${{ github.ref_name }}
+          path: debs-out/*.deb
+          if-no-files-found: error
+
+      - name: Upload .deb packages to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: debs-out/*.deb
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}

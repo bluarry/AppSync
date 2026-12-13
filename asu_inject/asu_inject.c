@@ -17,13 +17,22 @@ extern char ***_NSGetEnviron(void);
 extern int proc_listallpids(void *, int);
 extern int proc_pidpath(int, void *, uint32_t);
 
-static const char *cynject_path = ROOT_PATH("/usr/bin/cynject");
-static const char *inject_criticald_path = ROOT_PATH("/electra/inject_criticald");
-static const char *dylib_path = ROOT_PATH("/Library/MobileSubstrate/DynamicLibraries/AppSyncUnified-installd.dylib");
+// These cannot be initialised at file scope: modern rootless.h implementations
+// expand ROOT_PATH() to a GCC statement expression (libroot's
+// JBROOT_PATH_CSTRING), which is only valid inside a function.
+static const char *cynject_path = NULL;
+static const char *inject_criticald_path = NULL;
+static const char *dylib_path = NULL;
 static const char *dispatch_queue_name = NULL;
 static const char *process_name = "installd";
 static int process_buffer_size = 4096;
 static pid_t process_pid = -1;
+
+static void init_paths(void) {
+	cynject_path = ROOT_PATH("/usr/bin/cynject");
+	inject_criticald_path = ROOT_PATH("/electra/inject_criticald");
+	dylib_path = ROOT_PATH("/Library/MobileSubstrate/DynamicLibraries/AppSyncUnified-installd.dylib");
+}
 
 static boolean_t find_process(const char *name, pid_t *ppid_ret) {
 	pid_t *pid_buffer;
@@ -95,6 +104,8 @@ static void inject_dylib(const char *name, pid_t pid, const char *dylib) {
 }
 
 int main(int argc, char *argv[]) {
+	init_paths();
+
 	printf("asu_inject for AppSync Unified\n");
 	printf("Copyright (C) 2014-2024 Karen/あけみ\n");
 	if (access(DPKG_PATH, F_OK) == -1) {

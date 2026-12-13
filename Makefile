@@ -1,6 +1,15 @@
+export DEBUG = 0
+
+# Rootless packages only exist on iOS 15 and above, and those devices are
+# 64-bit only — building legacy architectures into a rootless package produces
+# a .deb that dpkg refuses to install on modern jailbreaks.
+ifeq ($(THEOS_PACKAGE_SCHEME),rootless)
+export TARGET = iphone:clang:latest:15.0
+export ARCHS = arm64 arm64e
+else
 export TARGET = iphone:clang:latest:5.0
 export ARCHS = armv7 armv7s arm64 arm64e
-export DEBUG = 0
+endif
 
 THEOS_PACKAGE_DIR_NAME = debs
 PACKAGE_VERSION = $(THEOS_PACKAGE_BASE_VERSION)

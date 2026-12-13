@@ -18,11 +18,15 @@
 #define L_LAUNCHDAEMON_PATH "/Library/LaunchDaemons"
 #define SL_LAUNCHDAEMON_PATH "/System" L_LAUNCHDAEMON_PATH
 
-#define INSTALLD_PLIST_PATH_L ROOT_PATH(L_LAUNCHDAEMON_PATH) "/com.apple.mobile.installd.plist"
+// NOTE: ROOT_PATH() must always be given the complete path in one string
+// literal. Modern rootless.h implementations expand it to a function call
+// (libroot's JBROOT_PATH_CSTRING), so concatenating a suffix onto the result
+// ("ROOT_PATH(dir) \"/file.plist\"") is no longer valid C.
+#define INSTALLD_PLIST_PATH_L ROOT_PATH("/Library/LaunchDaemons/com.apple.mobile.installd.plist")
 #define INSTALLD_PLIST_PATH_SL SL_LAUNCHDAEMON_PATH "/com.apple.mobile.installd.plist"
 
-#define ASU_INJECT_PLIST_PATH ROOT_PATH(L_LAUNCHDAEMON_PATH) "/ai.akemi.asu_inject.plist"
-#define ASU_INJECT_PLIST_PATH_OLD ROOT_PATH(L_LAUNCHDAEMON_PATH) "/net.angelxwind.asu_inject.plist"
+#define ASU_INJECT_PLIST_PATH ROOT_PATH("/Library/LaunchDaemons/ai.akemi.asu_inject.plist")
+#define ASU_INJECT_PLIST_PATH_OLD ROOT_PATH("/Library/LaunchDaemons/net.angelxwind.asu_inject.plist")
 
 typedef struct __CFUserNotification *CFUserNotificationRef;
 FOUNDATION_EXTERN CFUserNotificationRef CFUserNotificationCreate(CFAllocatorRef allocator, CFTimeInterval timeout, CFOptionFlags flags, SInt32 *error, CFDictionaryRef dictionary);

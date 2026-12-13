@@ -1,0 +1,144 @@
+name: Build DEB
+
+on:
+  push:
+    branches:
+      - master
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - 'changelog-inline.html'
+      - 'redditpost.md'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-deb-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-debs:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache Theos installation
+        uses: actions/cache@v4
+        with:
+          path: ~/theos
+          key: theos-macos-${{ runner.arch }}-v1
+          restore-keys: |
+            theos-macos-${{ runner.arch }}-
+
+      - name: Set up Theos
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          chmod +x scripts/ci-setup-theos.sh scripts/build-debs.sh
+          ./scripts/ci-setup-theos.sh
+
+      - name: Install packaging dependencies
+        run: |
+          brew list ldid >/dev/null 2>&1 || brew install ldid
+          brew list dpkg >/dev/null 2>&1 || brew install dpkg
+          brew list xz >/dev/null 2>&1 || brew install xz
+
+      - name: Build .deb packages
+        run: |
+          ./scripts/build-debs.sh debs-out
+
+      - name: Show package metadata
+        run: |
+          for deb in debs-out/*.deb; do
+            echo "::group::${deb}"
+            dpkg-deb -I "${deb}"
+            echo "::endgroup::"
+          done
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: appsync-unified-debs-${{ github.sha }}
+          path: debs-out/*.deb
+          if-no-files-found: error
+
+      - name: Publish rolling pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: pre-release
+        run: |
+          set -euo pipefail
+
+          VERSION=$(tr -d '\r' < control | awk -F': ' '/^Version:/ { print $2; exit }')
+          if [[ -z "${VERSION}" ]]; then
+            echo "Could not read the Version field from control"
+            exit 1
+          fi
+
+          SHORT_SHA=$(git rev-parse --short=7 "${GITHUB_SHA}")
+          SUBJECT=$(git log -1 --format=%s "${GITHUB_SHA}")
+
+          NOTES_FILE="${RUNNER_TEMP}/prerelease-notes.md"
+          {
+            printf '%s\n\n' "Pre-release .deb packages built from the latest [\`${GITHUB_REF_NAME}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commits/${GITHUB_REF_NAME}) commit. Each push replaces the packages on this release."
+            printf -- '- Version: %s\n' "${VERSION}"
+            printf -- '- Commit: [`%s`](%s/%s/commit/%s)\n' "${SHORT_SHA}" "${GITHUB_SERVER_URL}" "${GITHUB_REPOSITORY}" "${GITHUB_SHA}"
+            printf -- '- Message: %s\n' "${SUBJECT}"
+            printf -- '- Workflow run: [%s](%s/%s/actions/runs/%s)\n' "${GITHUB_RUN_ID}" "${GITHUB_SERVER_URL}" "${GITHUB_REPOSITORY}" "${GITHUB_RUN_ID}"
+            printf '\nPackages:\n\n'
+            for deb in debs-out/*.deb; do
+              printf -- '- `%s`\n' "$(basename "${deb}")"
+            done
+          } > "${NOTES_FILE}"
+
+          # Keep one tag for the branch and move it to the commit that was built.
+          git tag -f "${RELEASE_TAG}" "${GITHUB_SHA}"
+          git push origin "refs/tags/${RELEASE_TAG}" --force
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release edit "${RELEASE_TAG}" \
+              --target "${GITHUB_SHA}" \
+              --title "development" \
+              --prerelease=true \
+              --latest=false \
+              --notes-file "${NOTES_FILE}"
+          else
+            gh release create "${RELEASE_TAG}" \
+              --target "${GITHUB_SHA}" \
+              --title "development" \
+              --prerelease \
+              --latest=false \
+              --verify-tag \
+              --notes-file "${NOTES_FILE}"
+          fi
+
+          for deb in debs-out/*.deb; do
+            gh release upload "${RELEASE_TAG}" "${deb}" --clobber
+          done
+
+          # Drop stale packages from earlier commits so the release only ever
+          # carries the artifacts of the commit it points at.
+          shopt -s nullglob
+          deployed=()
+          for deb in debs-out/*.deb; do
+            deployed+=("$(basename "${deb}")")
+          done
+
+          mapfile -t assets < <(gh release view "${RELEASE_TAG}" --json assets --jq '.assets[].name')
+          for name in "${assets[@]}"; do
+            keep=0
+            for deb_name in "${deployed[@]}"; do
+              if [[ "${name}" == "${deb_name}" ]]; then
+                keep=1
+                break
+              fi
+            done
+            if [[ "${keep}" -eq 0 ]]; then
+              gh release delete-asset "${RELEASE_TAG}" "${name}" --yes
+            fi
+          done

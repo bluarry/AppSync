@@ -1,0 +1,13 @@
+# Keep checked-out line endings predictable: the CI build runs bash scripts and
+# reads Debian control files, both of which break on CRLF.
+* text=auto
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+control text eol=lf
+Makefile text eol=lf
+*.x text eol=lf
+*.m text eol=lf
+*.cpp text eol=lf
+*.h text eol=lf
+*.plist text eol=lf

@@ -2,6 +2,7 @@
 .theos/*
 .theos-rootless/*
 debs/*
+debs-out/*
 *.deb
 *.dylib
 **/.theos/*
@@ -12,3 +13,5 @@ debs/*
 _/*
 */obj/*
 **/obj/*
+.idea/
+.openidea/
