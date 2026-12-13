@@ -171,6 +171,21 @@ void Write64(std::vector<uint8_t> &buffer, size_t offset, uint64_t value) {
 	memcpy(buffer.data() + offset, &value, sizeof(value));
 }
 
+// Code signature blobs are stored big-endian (Apple's own signatures are, and
+// every reader — cs_blobs.h here, libmis, the kernel — applies ntohl), even
+// though the Mach-O around them is little-endian.
+uint32_t Swap32(uint32_t value) {
+	return ((value & 0x000000ffu) << 24) | ((value & 0x0000ff00u) << 8) | ((value & 0x00ff0000u) >> 8) | ((value & 0xff000000u) >> 24);
+}
+
+uint64_t Swap64(uint64_t value) {
+	return ((uint64_t) Swap32((uint32_t) (value & 0xffffffffu)) << 32) | Swap32((uint32_t) (value >> 32));
+}
+
+void Write32BE(std::vector<uint8_t> &buffer, size_t offset, uint32_t value) {
+	Write32(buffer, offset, Swap32(value));
+}
+
 } // namespace
 
 bool asuAdhocSignMachO(const char *path, const char *identifier, const char *entitlementsXml, size_t entitlementsLength) {
@@ -463,9 +478,9 @@ bool asuAdhocSignMachO(const char *path, const char *identifier, const char *ent
 	memset(signature, 0, signatureSize);
 
 	// --- SuperBlob header --------------------------------------------------
-	Write32(output, signatureOffset + offsetof(struct SuperBlob, blob.magic), kMagicEmbeddedSignature);
-	Write32(output, signatureOffset + offsetof(struct SuperBlob, blob.length), (uint32_t) superBlobSize);
-	Write32(output, signatureOffset + offsetof(struct SuperBlob, count), (uint32_t) indexCount);
+	Write32BE(output, signatureOffset + offsetof(struct SuperBlob, blob.magic), kMagicEmbeddedSignature);
+	Write32BE(output, signatureOffset + offsetof(struct SuperBlob, blob.length), (uint32_t) superBlobSize);
+	Write32BE(output, signatureOffset + offsetof(struct SuperBlob, count), (uint32_t) indexCount);
 
 	const size_t indexesOffset = signatureOffset + sizeof(struct SuperBlob);
 	const size_t firstBlobOffset = indexesOffset + indexCount * sizeof(struct BlobIndex);
@@ -473,19 +488,19 @@ bool asuAdhocSignMachO(const char *path, const char *identifier, const char *ent
 	const size_t codeDirectoryOffset = firstBlobOffset;
 	const size_t entitlementsOffset = codeDirectoryOffset + codeDirectoryBlobSize;
 
-	Write32(output, indexesOffset + offsetof(struct BlobIndex, type), kSlotCodeDirectory);
-	Write32(output, indexesOffset + offsetof(struct BlobIndex, offset), (uint32_t) (codeDirectoryOffset - signatureOffset));
+	Write32BE(output, indexesOffset + offsetof(struct BlobIndex, type), kSlotCodeDirectory);
+	Write32BE(output, indexesOffset + offsetof(struct BlobIndex, offset), (uint32_t) (codeDirectoryOffset - signatureOffset));
 
 	if (entitlementsXml != NULL) {
 		const size_t secondIndex = indexesOffset + sizeof(struct BlobIndex);
-		Write32(output, secondIndex + offsetof(struct BlobIndex, type), kSlotEntitlements);
-		Write32(output, secondIndex + offsetof(struct BlobIndex, offset), (uint32_t) (entitlementsOffset - signatureOffset));
+		Write32BE(output, secondIndex + offsetof(struct BlobIndex, type), kSlotEntitlements);
+		Write32BE(output, secondIndex + offsetof(struct BlobIndex, offset), (uint32_t) (entitlementsOffset - signatureOffset));
 	}
 
 	// --- entitlements blob -------------------------------------------------
 	if (entitlementsXml != NULL) {
-		Write32(output, entitlementsOffset + offsetof(struct Blob, magic), kMagicEmbeddedEntitlements);
-		Write32(output, entitlementsOffset + offsetof(struct Blob, length), (uint32_t) entitlementsBlobSize);
+		Write32BE(output, entitlementsOffset + offsetof(struct Blob, magic), kMagicEmbeddedEntitlements);
+		Write32BE(output, entitlementsOffset + offsetof(struct Blob, length), (uint32_t) entitlementsBlobSize);
 		memcpy(output.data() + entitlementsOffset + sizeof(struct Blob), entitlementsXml, entitlementsLength);
 	}
 
@@ -495,30 +510,30 @@ bool asuAdhocSignMachO(const char *path, const char *identifier, const char *ent
 	const size_t specialHashesOffset = identifierOffset + identifierLength;
 	const size_t codeHashesOffset = specialHashesOffset + (size_t) specialSlots * kHashSize;
 
-	Write32(output, codeDirectoryOffset + offsetof(struct Blob, magic), kMagicCodeDirectory);
-	Write32(output, codeDirectoryOffset + offsetof(struct Blob, length), (uint32_t) codeDirectoryBlobSize);
+	Write32BE(output, codeDirectoryOffset + offsetof(struct Blob, magic), kMagicCodeDirectory);
+	Write32BE(output, codeDirectoryOffset + offsetof(struct Blob, length), (uint32_t) codeDirectoryBlobSize);
 
 	std::vector<uint8_t> directory(sizeof(struct CodeDirectory), 0);
 	struct CodeDirectory *fields = (struct CodeDirectory *) directory.data();
-	fields->version = 0x00020400;
-	fields->flags = 0;
-	fields->hashOffset = (uint32_t) (codeHashesOffset - codeDirectoryOffset);
-	fields->identOffset = (uint32_t) (identifierOffset - codeDirectoryOffset);
-	fields->nSpecialSlots = specialSlots;
-	fields->nCodeSlots = codeSlots;
-	fields->codeLimit = (uint32_t) (limit > UINT32_MAX ? UINT32_MAX : limit);
+	fields->version = Swap32(0x00020400);
+	fields->flags = Swap32(0);
+	fields->hashOffset = Swap32((uint32_t) (codeHashesOffset - codeDirectoryOffset));
+	fields->identOffset = Swap32((uint32_t) (identifierOffset - codeDirectoryOffset));
+	fields->nSpecialSlots = Swap32(specialSlots);
+	fields->nCodeSlots = Swap32(codeSlots);
+	fields->codeLimit = Swap32((uint32_t) (limit > UINT32_MAX ? UINT32_MAX : limit));
 	fields->hashSize = (uint8_t) kHashSize;
 	fields->hashType = kHashTypeSHA256;
 	fields->platform = 0;
 	fields->pageSize = (uint8_t) kPageShift;
-	fields->spare2 = 0;
-	fields->scatterOffset = 0;
-	fields->teamIDOffset = 0;
-	fields->spare3 = 0;
-	fields->codeLimit64 = 0;
-	fields->execSegBase = (uint64_t) (executableStart == SIZE_MAX ? 0 : executableStart);
-	fields->execSegLimit = (uint64_t) (executableEnd > executableStart ? executableEnd - executableStart : 0);
-	fields->execSegFlags = (filetype == MH_EXECUTE ? kExecSegMainBinary : 0) | kExecSegAllowUnsigned;
+	fields->spare2 = Swap32(0);
+	fields->scatterOffset = Swap32(0);
+	fields->teamIDOffset = Swap32(0);
+	fields->spare3 = Swap32(0);
+	fields->codeLimit64 = Swap64(0);
+	fields->execSegBase = Swap64((uint64_t) (executableStart == SIZE_MAX ? 0 : executableStart));
+	fields->execSegLimit = Swap64((uint64_t) (executableEnd > executableStart ? executableEnd - executableStart : 0));
+	fields->execSegFlags = Swap64((filetype == MH_EXECUTE ? kExecSegMainBinary : 0) | kExecSegAllowUnsigned);
 
 	memcpy(output.data() + codeDirectoryStructOffset, directory.data(), directory.size());
 	memcpy(output.data() + identifierOffset, identifier, identifierLength);
