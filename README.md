@@ -73,8 +73,3 @@ posix_spawn(…/Runner.app/Runner) failed, error 0x55 - Bad executable (or share
 - 上游 README 的英文原文保留在 [README.en.md](README.en.md)，也请支持上游作者的官方源 <https://cydia.akemi.ai/>。
 
 感谢 Karen/あけみ 以及所有贡献者。
-
-## 声明
-
-**请不要用本项目进行盗版行为。** AppSync Unified 首先是面向开发者的工具（安装自研未签名构建、Xcode 调试、克隆/降级等）。
-请支持你使用的软件与插件的开发者。若你使用的 IPA 需要付费购买或订阅，请购买正版。
