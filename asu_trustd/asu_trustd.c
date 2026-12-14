@@ -243,12 +243,41 @@ static size_t RegisterTree(const char *root, int depth) {
 }
 
 // The kernel trust cache only lives in memory: a reboot or a re-jailbreak
-// rebuilds it and drops everything registered here. So every so often the
-// change tracking is thrown away and everything is registered again.
-#define ASU_FULL_PASS_EVERY 40  // 40 * ASU_INTERVAL seconds (~2 min)
+// rebuilds it and drops everything registered here, so every so often the change
+// tracking is thrown away and every bundle is registered again.
+#define ASU_FULL_PASS_EVERY 40  // 40 * ASU_INTERVAL seconds (~2 minutes)
+
+// Remembers which bundles were already processed, keyed by path and directory
+// mtime, so the daemon does not re-register dozens of images every few seconds.
+#define ASU_SEEN_MAX 128
+static struct {
+	char path[PATH_MAX];
+	long mtime;
+} gSeen[ASU_SEEN_MAX];
+static size_t gSeenCount = 0;
 
 static void ForgetSeen(void) {
 	gSeenCount = 0;
+}
+
+// Returns 0 when the bundle should be scanned, -1 when it was already handled.
+static int SeenSlot(const char *path, long mtime) {
+	for (size_t i = 0; i < gSeenCount; ++i) {
+		if (strcmp(gSeen[i].path, path) == 0) {
+			if (gSeen[i].mtime == mtime) {
+				return -1;
+			}
+			gSeen[i].mtime = mtime;
+			return 0;
+		}
+	}
+	if (gSeenCount >= ASU_SEEN_MAX) {
+		return -1;
+	}
+	snprintf(gSeen[gSeenCount].path, PATH_MAX, "%s", path);
+	gSeen[gSeenCount].mtime = mtime;
+	gSeenCount++;
+	return 0;
 }
 
 static void ScanOnce(bool fullPass) {
@@ -281,6 +310,14 @@ static void ScanOnce(bool fullPass) {
 			}
 			char bundle[PATH_MAX];
 			snprintf(bundle, sizeof(bundle), "%s/%s", path, app->d_name);
+
+			struct stat info;
+			if (stat(bundle, &info) != 0) {
+				continue;
+			}
+			if (!fullPass && SeenSlot(bundle, (long) info.st_mtime) != 0) {
+				continue;
+			}
 			total += RegisterTree(bundle, 0);
 		}
 		closedir(apps);
