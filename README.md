@@ -1,121 +1,80 @@
-# AppSync Unified
-###### Unified AppSync dynamic library for iOS 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, and 18.
+# AppSync Unified（本项目为改造版）
 
-## What is AppSync Unified?
+> English README: [README.en.md](README.en.md) ｜ 上游原项目：[akemin-dayo/AppSync](https://github.com/akemin-dayo/AppSync)
 
-AppSync Unified is a tweak that allows users to freely install ad-hoc signed, fakesigned, unsigned, or expired IPA app packages on their iOS devices that iOS would otherwise consider invalid.
+在越狱的 iOS 上安装 **ad-hoc 签名 / 伪造签名 / 未签名 / 证书已过期** 的 IPA，并且**装完之后能正常打开**。
 
-Some popular use cases include:
+## 下载
 
-* Installing freely-distributed apps that are unavailable from the App Store without having to re-sign the apps in question every 7 days (if the user does not have a subscription to the Apple Developer Program)
-* Assisting in the development of iOS applications with Xcode
-* Cloning or downgrading already-installed apps
+从 [Releases](https://github.com/bluarry/AppSync/releases/latest) 下载对应包：
 
----
+| 包 | 适用 | 文件名 |
+|---|---|---|
+| rootless（iOS 15+ 的越狱，`/var/jb`） | Dopamine / palera1n rootless 等 | `ai.akemi.appsyncunified_<版本>_iphoneos-arm64.deb` |
+| rootful（旧式越狱，`/` 直写） | checkra1n / unc0ver 等 | `ai.akemi.appsyncunified_<版本>_iphoneos-arm.deb` |
 
-## How do I install AppSync Unified on my jailbroken iOS device?
+安装方式：Sileo / Zebra / Filza 里打开 deb，或 `dpkg -i <deb>`。
+装完**建议重启用户态**（`launchctl reboot userspace` / `ldrestart`）一次以激活 tweak。
 
-AppSync Unified is available from **Karen/あけみ's Repo: https://cydia.akemi.ai/** ([Tap here on your device to automatically add the repo!](https://cydia.akemi.ai/add.php))
+## 本项目改造了什么
 
-If you do not see AppSync Unified listed in Karen/あけみ's Repo, then that just means you have another repository added that is also hosting a copy of AppSync Unified under the same package ID.
+上游 AppSync Unified 解决的是「**装得上**」：它 hook `installd`，让签名不合法的 IPA 通过安装期校验。
 
-**_Please_ only ever install the official, unmodified release from Karen/あけみ's Repo for your own safety, and to ensure proper operation!** Third-party modified versions from other repositories can and _have_ broken various users' iOS installations in the past.
+但在 iOS 15+ 的越狱（如 Dopamine）上，这还不够——**点开应用时会失败**，`launchd` 日志里是：
 
-By installing third-party modified versions of _any system tweak_ like AppSync Unified, you are putting the security and stability of your iOS device and your personal data at risk.
-
----
-
-## Help! I installed AppSync Unified, but it doesn't seem to be working after I resprung from Cydia/Zebra/Sileo/etc.!
-
-If AppSync Unified is not working after installation, please reboot your device or perform a userspace reboot (`launchctl reboot userspace`, `ldrestart`, etc.) to activate it. You will only need to do this ONCE.
-
-This issue appears to be caused by what …seems like a Cydia Substrate/Substitute bug(?) that's resurfaced from years ago, and occurs _really_ rarely, so it's an absolute nightmare of a bug. It's especially frustrating for me since I'm such a perfectionist when it comes to software development, too ww (🍍˃̶͈̀ロ˂̶͈́)੭ꠥ⁾⁾
-
-**For the curious developers among you:** AppSync Unified's `postinst` binary (see [pkg-actions.m](pkg-actions/pkg-actions.m)) restarts `installd` via `launchctl` — for some reason though, it seems like Cydia Substrate and/or Substitute doesn't always inject the dylib properly into `installd` when it is reloaded via `launchctl` in this way.
-
-I tried _really_ hard to determine the cause of this, but I really have no idea what could be causing this. The dylib has _long_ since been written to the filesystem by the time `postinst` was _executed_, let alone when `launchctl` was even called by `posix_spawn`.
-
-I guess for now, all I can do is inform people about the bug and how to resolve it. ⊂⌒~⊃｡Д｡🍍)⊃
-
-Hopefully I'll be able to properly resolve this in time.
-
----
-
-## Regarding piracy…
-
-**Please do NOT use AppSync Unified for piracy.**
-
-AppSync Unified is a development tool designed for app developers first and foremost, alongside other valid legal uses that I support — a few of which are outlined above.
-
-**Software piracy is illegal.** Please support the developers of the iOS software you use, whether they be app developers on the App Store or tweak developers on Chariz/Dynastic/etc.
-
-They're just trying to make a living too, much like you and I.
-
----
-
-## How do I build AppSync Unified?
-
-First, make sure you have [Theos](https://github.com/theos/theos) installed. If you don't, [please refer to the official documentation](https://theos.dev/docs/installation) on how to set up Theos on your operating system of choice.
-
-Once you've confirmed that you have Theos installed, open up Terminal and run the following commands:
-
-```shell
-git clone https://github.com/akemin-dayo/AppSync.git
-cd AppSync/
-make
-make package
+```text
+posix_spawn(…/Runner.app/Runner) failed, error 0x55 - Bad executable (or shared library)
 ```
 
-And you should have a freshly built *.deb package file of AppSync Unified!
+原因是内核 `execve` 要求镜像的 cdhash 被信任，AppSync 的伪造签名信息不覆盖这一步。
 
----
+本项目的改动：
 
-## Do I need to do anything in order to use Xcode with AppSync Unified?
+| 改动 | 说明 |
+|---|---|
+| **新增 `asu_trustd` 守护进程** | 每 3 秒扫描 `/private/var/containers/Bundle/Application`，把**没有证书链**的 arm64 镜像 cdhash 通过 `jbctl trustcache add` 登记进越狱的信任缓存；每约 2 分钟全量重登记一次（信任缓存是内存态，重启/重越狱后会清空） |
+| **安装期处理增强** | 规范化 payload 权限（修 Windows 重打包产生的 0644 FAT 属性）、为未签名镜像补齐 `application-identifier`，避免 `0xE800801C` |
+| **构建** | 全部由 GitHub Actions 产出（`.github/workflows/`），不再使用本地编译产物 |
+| **文档** | [`docs/fakesigned-app-launch.md`](docs/fakesigned-app-launch.md)：三道关卡、排障手册、走过的弯路 |
 
-No, not unless you're using Xcode 6 or below.
+守护进程只做「读目录 + 调用 `jbctl`」——不写 app 容器、不 hook 系统进程，因此不会再出现「无法与帮助程序通信」这类把 `installd` 搞崩的问题。
 
-As long as you're using a … _reasonably_ modern version of Xcode (7 or above, really), just use Xcode with your iOS device as you would normally!
+### 效果
 
-That being said, if for some reason you _are_ using Xcode 6 or below, please follow this old tutorial I wrote up all the way back in 2014: [Tutorial: How to use AppSync Unified for development with Xcode 6 or below](https://akemi.ai/?page/how2asu)
+装 IPA → 等几秒 → 直接点开，全程不需要手动跑命令，也不需要 sideload 重签（前提是这个包本身的信任/描述文件没有过期；**证书信任开关仍由 iOS 自己决定**）。
 
----
+## 使用与排障
 
-## I'm a developer — do you have a rough high-level explanation as to how this all works?
+日常使用就是「装 IPA，然后点开」。如果打不开，先看现象：
 
-As of AppSync Unified 90.0, ASU is split into two separate dynamic libraries — `AppSyncUnified-installd` and `AppSyncUnified-FrontBoard`.
+| 现象 | 含义 | 处理 |
+|---|---|---|
+| 提示「不再可用」/ 点了没反应 | 系统里没有这个 app 的安装记录 | 用安装器（Sileo/Filza 的「安装 IPA」）**重装一次** |
+| 闪退且日志有 `0x55 / 85 Bad executable` | cdhash 未被信任 | 确认 `asu_trustd` 在跑：`tail /var/tmp/asu_trustd.log` |
+| 能启动但白屏/闪退 | app 自身问题（例如 Flutter 初始化失败） | 与本 tweak 无关，换一个正常构建 |
 
-### `AppSyncUnified-installd`
+细节见 [`docs/fakesigned-app-launch.md`](docs/fakesigned-app-launch.md)。
 
-`AppSyncUnified-installd` injects into — you guessed it — `installd`, which is where the vast majority of ASU's functionality resides in.
+## 构建
 
-AppSync Unified utilises Cydia Substrate's dynamic hooking function `MSHookFunction()` (which is also shimmed appropriately for systems that use Substitute as their code injection platform instead) to bypass `installd`'s signature checks. For iOS 13 and below, the main function being modified is `MISValidateSignatureAndCopyInfo()`, while on iOS 14 and above, it is `MISValidateSignatureAndCopyInfoWithProgress()`.
+只使用 CI：
 
-Using `MSFindSymbol()`, AppSync Unified determines which function is present on the system it's currently running on and appropriately hooks the correct one.
+- `.github/workflows/build-deb.yml`：每次 push 构建并把两个 deb 发布到 rolling `pre-release`
+- `.github/workflows/release-deb.yml`：打 tag 时构建并发布正式 release
 
-When iOS makes a request to install an app, one of the two functions mentioned above will be called, and AppSync Unified's injected `ASU_MISValidateSignatureAndCopyInfo()` function will take over.
+本地构建脚本（`scripts/build-debs.sh`）仅用于参考，**本机工具链可能与 CI 不一致，产物不要用于发布**。
 
-If the app in question has valid signing information, AppSync Unified will not make any modifications to it, and simply pass the information along to the original Apple-implemented function, letting the app installation process carry on as if the system was not modified at all.
+## 致谢
 
-On the other hand, if the app contains invalid signing information, AppSync Unified will generate the appropriate signing information required and pass it along to the system. As of AppSync Unified 90.0, this process also includes code directory hash value (`cdhash`) computation.
+本项目是 [akemin-dayo/AppSync](https://github.com/akemin-dayo/AppSync)（作者 Karen/あけみ）的改造版：
 
-AppSync Unified also hooks two other functions — `SecCertificateCreateWithData()` and `SecCertificateCopySubjectSummary()`. The modifications work in pretty much the same way as above — if the original certificate is valid, don't touch anything at all. If it isn't valid, then just… present a valid certificate to iOS.
+- 安装期校验绕过、`installd` / `FrontBoard` hook、`pkg-actions` 设计都来自上游；
+- 上游解决了「装得上」，本项目只是补上「打得开」这一层，并保持原有行为不变；
+- 上游 README 的英文原文保留在 [README.en.md](README.en.md)，也请支持上游作者的官方源 <https://cydia.akemi.ai/>。
 
-### `AppSyncUnified-FrontBoard`
+感谢 Karen/あけみ 以及所有贡献者。
 
-AppSync Unified 90.0 introduced a second dynamic library that injects into the `FrontBoard` and `FrontBoardServices` private frameworks. This is done in order to bypass a set of signature verifications that are performed at app runtime, generally used for timed app expirations.
+## 声明
 
-That being said, the modifications are actually… incredibly simple.
-
-On iOS 9.3.x to iOS 13, AppSync Unified hooks the Objective-C methods `-(NSUInteger) trustStateWithTrustRequiredReasons:(NSUInteger *)reasons` and `-(NSUInteger) trustState` found in the class `FBApplicationTrustData`, and forces both methods to always return the value used to signal to iOS that the app that the user is attempting to launch is valid and trusted.
-
-On iOS 14 and above, it's… basically the same thing, but targetting a different method — `-(NSUInteger) trustStateForApplication:(id)application` found in the class `FBSSignatureValidationService` — since Apple moved the relevant functionality from `FrontBoard` to `FrontBoardServices`.
-
-…
-
-And that's about it! This explanation is obviously _incredibly_ simplified (the best explanation is just to read the code!), but hopefully it gives you a grasp on how everything works. c:
-
----
-
-## License
-
-Licensed under [GPLv3](http://www.gnu.org/copyleft/gpl.html).
+**请不要用本项目进行盗版行为。** AppSync Unified 首先是面向开发者的工具（安装自研未签名构建、Xcode 调试、克隆/降级等）。
+请支持你使用的软件与插件的开发者。若你使用的 IPA 需要付费购买或订阅，请购买正版。
