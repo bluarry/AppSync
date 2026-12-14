@@ -242,7 +242,19 @@ static size_t RegisterTree(const char *root, int depth) {
 	return registered;
 }
 
-static void ScanOnce(void) {
+// The kernel trust cache only lives in memory: a reboot or a re-jailbreak
+// rebuilds it and drops everything registered here. So every so often the
+// change tracking is thrown away and everything is registered again.
+#define ASU_FULL_PASS_EVERY 40  // 40 * ASU_INTERVAL seconds (~2 min)
+
+static void ForgetSeen(void) {
+	gSeenCount = 0;
+}
+
+static void ScanOnce(bool fullPass) {
+	if (fullPass) {
+		ForgetSeen();
+	}
 	DIR *root = opendir(ASU_APP_ROOT);
 	if (root == NULL) {
 		return;
@@ -287,12 +299,18 @@ int main(int argc, char **argv) {
 	Log("=== asu_trustd started (jbctl=%s) ===", JbctlPath() != NULL ? JbctlPath() : "missing");
 
 	if (getenv("ASU_TRUSTD_ONCE") != NULL) {
-		ScanOnce();
+		ScanOnce(true);
 		return 0;
 	}
 
+	unsigned long pass = 0;
 	for (;;) {
-		ScanOnce();
+		bool fullPass = (pass % ASU_FULL_PASS_EVERY) == 0;
+		ScanOnce(fullPass);
+		if (fullPass) {
+			Log("full pass: re-registered everything (%lu passes so far)", pass);
+		}
+		pass++;
 		sleep(ASU_INTERVAL);
 	}
 	return 0;
